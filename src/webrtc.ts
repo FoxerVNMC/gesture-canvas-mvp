@@ -143,7 +143,7 @@ export function connectAsStage(
 
 export interface PhoneConnection {
   sendOffer: (stream: MediaStream) => Promise<void>;
-  replaceVideoTrack: (track: MediaStreamTrack) => Promise<void>;
+  replaceVideoTrack: (track: MediaStreamTrack) => Promise<boolean>;
   close: () => void;
 }
 
@@ -206,12 +206,14 @@ export function connectAsPhone(
     ws.send(JSON.stringify({ type: 'offer', sdp: offer }));
   };
 
-  const replaceVideoTrack = async (track: MediaStreamTrack) => {
-    if (!pc) return;
+  const replaceVideoTrack = async (track: MediaStreamTrack): Promise<boolean> => {
+    if (!pc || pc.connectionState === 'closed') return false;
     const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
     if (sender) {
       await sender.replaceTrack(track);
+      return true;
     }
+    return false;
   };
 
   callbacks.onStatus('connecting');

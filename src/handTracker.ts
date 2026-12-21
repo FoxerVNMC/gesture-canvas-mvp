@@ -4,14 +4,33 @@ import {
   type NormalizedLandmark,
 } from '@mediapipe/tasks-vision';
 
-export type GestureType = 'none' | 'open_palm' | 'fist' | 'pointing_up' | 'victory';
+export type ConfigurableGesture =
+  | 'open_palm'
+  | 'fist'
+  | 'pointing_up'
+  | 'victory'
+  | 'thumbs_up'
+  | 'pinch';
+
+export type GestureType = 'none' | ConfigurableGesture;
+
+export const CONFIGURABLE_GESTURES: ConfigurableGesture[] = [
+  'open_palm',
+  'fist',
+  'pointing_up',
+  'victory',
+  'thumbs_up',
+  'pinch',
+];
 
 export const GESTURE_LABELS: Record<GestureType, string> = {
   none: 'Chưa nhận diện',
-  open_palm: 'Xòe tay (Open Palm)',
-  fist: 'Nắm tay (Fist)',
-  pointing_up: 'Giơ 1 ngón trỏ (Pointing Up)',
-  victory: 'Chữ V (Victory)',
+  open_palm: '✋ Xòe tay (Open Palm)',
+  fist: '✊ Nắm tay (Fist)',
+  pointing_up: '☝️ Giơ 1 ngón trỏ (Pointing Up)',
+  victory: '✌️ Chữ V (Victory)',
+  thumbs_up: '👍 Ngón cái (Thumbs Up)',
+  pinch: '🤏 Chụm ngón (Pinch)',
 };
 
 export interface HandDetection {
@@ -63,30 +82,45 @@ export async function loadHandLandmarker(): Promise<HandLandmarker> {
 }
 
 function dist(a: NormalizedLandmark, b: NormalizedLandmark): number {
-  const dx = a.x - b.x;
-  const dy = a.y - b.y;
-  return Math.hypot(dx, dy);
+  return Math.hypot(a.x - b.x, a.y - b.y);
 }
 
 /**
- * Simple landmark-based classifier for the 4 fixed gestures:
- * 1. Open Palm  2. Fist  3. Pointing Up  4. Victory (V)
+ * Simple landmark-based classifier for the 6 gestures:
+ * Open Palm, Fist, Pointing Up, Victory, Thumbs Up, Pinch.
  */
 export function classifyGesture(landmarks: NormalizedLandmark[]): GestureType {
   const wrist = landmarks[0];
+  const indexMcp = landmarks[5];
   const pinkyMcp = landmarks[17];
+  const handScale = Math.max(0.08, dist(wrist, landmarks[9]));
 
   const isFingerExtended = (tipIdx: number, pipIdx: number) =>
     dist(landmarks[tipIdx], wrist) > dist(landmarks[pipIdx], wrist) * 1.12;
 
-  const thumbExtended = dist(landmarks[4], pinkyMcp) > dist(landmarks[3], pinkyMcp) * 1.12;
+  const thumbExtended = dist(landmarks[4], pinkyMcp) > dist(landmarks[3], pinkyMcp) * 1.14;
   const indexExtended = isFingerExtended(8, 6);
   const middleExtended = isFingerExtended(12, 10);
   const ringExtended = isFingerExtended(16, 14);
   const pinkyExtended = isFingerExtended(20, 18);
 
-  const extendedCount =
+  // Pinch: thumb tip (4) very close to index tip (8)
+  const pinchDistance = dist(landmarks[4], landmarks[8]);
+  if (pinchDistance < handScale * 0.34 && (middleExtended || ringExtended || !indexExtended)) {
+    return 'pinch';
+  }
+
+  const nonThumbExtended =
     Number(indexExtended) + Number(middleExtended) + Number(ringExtended) + Number(pinkyExtended);
+
+  // Thumbs up: thumb clearly extended upward away from index MCP while other 4 fingers are folded
+  const thumbUpward =
+    thumbExtended &&
+    landmarks[4].y < landmarks[2].y - handScale * 0.08 &&
+    dist(landmarks[4], indexMcp) > handScale * 0.45;
+  if (thumbUpward && nonThumbExtended === 0) {
+    return 'thumbs_up';
+  }
 
   if (indexExtended && middleExtended && !ringExtended && !pinkyExtended) {
     return 'victory';
@@ -94,13 +128,10 @@ export function classifyGesture(landmarks: NormalizedLandmark[]): GestureType {
   if (indexExtended && !middleExtended && !ringExtended && !pinkyExtended) {
     return 'pointing_up';
   }
-  if (extendedCount >= 4 && (thumbExtended || extendedCount === 4)) {
+  if (nonThumbExtended >= 4) {
     return 'open_palm';
   }
-  if (extendedCount === 0 && !thumbExtended) {
-    return 'fist';
-  }
-  if (extendedCount === 0) {
+  if (nonThumbExtended === 0) {
     return 'fist';
   }
 
@@ -118,6 +149,39 @@ export function getPalmCenter(landmarks: NormalizedLandmark[]): { x: number; y: 
   return { x: x / ids.length, y: y / ids.length };
 }
 
+/**
+ * Smoothly interpolate detected hand landmarks toward the latest target frame
+ * so the 60fps Canvas render loop looks fluid between throttled ~22fps detections.
+ */
+export function lerpHands(
+  current: HandDetection[],
+  target: HandDetection[],
+  alpha = 0.34,
+): HandDetection[] {
+  if (target.length === 0) return [];
+  return target.map((tHand, idx) => {
+    const prevHand = current[idx];
+    if (!prevHand || prevHand.landmarks.length !== tHand.landmarks.length) {
+      return {
+        gesture: tHand.gesture,
+        landmarks: tHand.landmarks.map((lm) => ({ ...lm })),
+      };
+    }
+    return {
+      gesture: tHand.gesture,
+      landmarks: tHand.landmarks.map((tLm, i) => {
+        const pLm = prevHand.landmarks[i];
+        return {
+          x: pLm.x + (tLm.x - pLm.x) * alpha,
+          y: pLm.y + (tLm.y - pLm.y) * alpha,
+          z: pLm.z + (tLm.z - pLm.z) * alpha,
+          visibility: tLm.visibility,
+        };
+      }),
+    };
+  });
+}
+
 export function drawHandSkeleton(
   ctx: CanvasRenderingContext2D,
   landmarks: NormalizedLandmark[],
@@ -130,7 +194,7 @@ export function drawHandSkeleton(
 
   ctx.save();
   ctx.lineWidth = 2;
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.52)';
   ctx.beginPath();
   for (const [start, end] of HAND_CONNECTIONS) {
     const a = landmarks[start];

@@ -3,13 +3,24 @@ import QRCode from 'qrcode';
 import type { HandLandmarker, NormalizedLandmark } from '@mediapipe/tasks-vision';
 import {
   classifyGesture,
+  CONFIGURABLE_GESTURES,
   drawHandSkeleton,
   GESTURE_LABELS,
+  lerpHands,
   loadHandLandmarker,
+  type ConfigurableGesture,
   type GestureType,
   type HandDetection,
 } from './handTracker';
-import { EffectsEngine } from './effects';
+import {
+  cloneDefaultSettings,
+  EFFECT_OPTIONS,
+  EffectsEngine,
+  loadSettings,
+  saveSettings,
+  type GestureEffectConfig,
+  type GestureSettings,
+} from './effects';
 import {
   connectAsStage,
   createRoomId,
@@ -18,6 +29,9 @@ import {
 } from './webrtc';
 
 type SourceMode = 'none' | 'webcam' | 'phone';
+
+// Throttle MediaPipe detection to ~22 FPS so the 60fps Canvas loop stays smooth
+const DETECT_INTERVAL_MS = 45;
 
 function getCoverRect(vw: number, vh: number, cw: number, ch: number) {
   const videoRatio = vw / vh;
@@ -66,6 +80,11 @@ export default function App() {
   const [modelStatus, setModelStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  // Settings drawer state (persisted in localStorage)
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settings, setSettings] = useState<GestureSettings>(() => loadSettings());
+  const settingsRef = useRef<GestureSettings>(settings);
+
   // Phone QR modal state
   const [qrOpen, setQrOpen] = useState(false);
   const [roomId, setRoomId] = useState<string | null>(null);
@@ -80,6 +99,29 @@ export default function App() {
   useEffect(() => {
     sourceModeRef.current = sourceMode;
   }, [sourceMode]);
+
+  useEffect(() => {
+    settingsRef.current = settings;
+    saveSettings(settings);
+  }, [settings]);
+
+  const updateGestureSetting = <K extends keyof GestureEffectConfig>(
+    gestureKey: ConfigurableGesture,
+    field: K,
+    value: GestureEffectConfig[K],
+  ) => {
+    setSettings((prev) => ({
+      ...prev,
+      [gestureKey]: {
+        ...prev[gestureKey],
+        [field]: value,
+      },
+    }));
+  };
+
+  const handleResetSettings = () => {
+    setSettings(cloneDefaultSettings());
+  };
 
   const stopLocalWebcam = () => {
     if (localStreamRef.current) {
@@ -132,7 +174,12 @@ export default function App() {
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
+        video: {
+          facingMode: 'user',
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+          frameRate: { ideal: 24, max: 30 },
+        },
         audio: false,
       });
       localStreamRef.current = stream;
@@ -217,7 +264,7 @@ export default function App() {
     }
   };
 
-  // Main 60fps render & MediaPipe detection loop
+  // Decoupled 60fps Canvas render loop + throttled (~22fps) MediaPipe detection with lerp smoothing
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -225,7 +272,9 @@ export default function App() {
     if (!ctx) return;
 
     let rafId = 0;
-    let lastHands: HandDetection[] = [];
+    let targetHands: HandDetection[] = [];
+    let smoothedHands: HandDetection[] = [];
+    let lastDetectTime = 0;
     let lastGestureShown: GestureType = 'none';
 
     const resize = () => {
@@ -246,7 +295,11 @@ export default function App() {
       const video = videoRef.current;
       const mode = sourceModeRef.current;
       const hasVideo =
-        mode !== 'none' && video && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0;
+        mode !== 'none' &&
+        video &&
+        video.readyState >= 2 &&
+        video.videoWidth > 0 &&
+        video.videoHeight > 0;
 
       if (hasVideo && video) {
         const { dx, dy, dw, dh } = getCoverRect(video.videoWidth, video.videoHeight, width, height);
@@ -263,12 +316,17 @@ export default function App() {
         ctx.fillStyle = 'rgba(9, 9, 11, 0.35)';
         ctx.fillRect(0, 0, width, height);
 
-        // Run MediaPipe detection when a new video frame arrives
+        // Run MediaPipe detection on throttled interval (~22 FPS)
         const landmarker = landmarkerRef.current;
-        if (landmarker && video.currentTime !== lastVideoTimeRef.current) {
+        if (
+          landmarker &&
+          now - lastDetectTime >= DETECT_INTERVAL_MS &&
+          video.currentTime !== lastVideoTimeRef.current
+        ) {
+          lastDetectTime = now;
           lastVideoTimeRef.current = video.currentTime;
           const result = landmarker.detectForVideo(video, now);
-          lastHands = (result.landmarks ?? []).map((raw) => {
+          targetHands = (result.landmarks ?? []).map((raw) => {
             const mapped = mapLandmarksToCanvas(raw, dx, dy, dw, dh, width, height, true);
             return {
               landmarks: mapped,
@@ -276,26 +334,38 @@ export default function App() {
             };
           });
 
-          const primaryGesture = lastHands[0]?.gesture ?? 'none';
+          const primaryGesture = targetHands[0]?.gesture ?? 'none';
           if (primaryGesture !== lastGestureShown) {
             lastGestureShown = primaryGesture;
             setGesture(primaryGesture);
           }
         }
-      } else if (lastHands.length > 0) {
-        lastHands = [];
+
+        // Smoothly interpolate landmarks toward latest target every 60fps frame
+        smoothedHands = lerpHands(smoothedHands, targetHands, 0.34);
+      } else if (targetHands.length > 0 || smoothedHands.length > 0) {
+        targetHands = [];
+        smoothedHands = [];
         if (lastGestureShown !== 'none') {
           lastGestureShown = 'none';
           setGesture('none');
         }
       }
 
-      // Render 2D Canvas effects (coordinates already mapped & mirrored to canvas)
-      effectsRef.current.updateAndRender(ctx, width, height, lastHands, now, false);
+      // Render 2D Canvas effects using live settings ref
+      effectsRef.current.updateAndRender(
+        ctx,
+        width,
+        height,
+        smoothedHands,
+        now,
+        settingsRef.current,
+        false,
+      );
 
       // Optional hand skeleton overlay
       if (showSkeletonRef.current) {
-        for (const hand of lastHands) {
+        for (const hand of smoothedHands) {
           drawHandSkeleton(ctx, hand.landmarks, width, height, false);
         }
       }
@@ -323,7 +393,12 @@ export default function App() {
 
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-neutral-950 text-white">
-      <video ref={videoRef} playsInline muted className="pointer-events-none fixed opacity-0 w-px h-px" />
+      <video
+        ref={videoRef}
+        playsInline
+        muted
+        className="pointer-events-none fixed h-px w-px opacity-0"
+      />
       <canvas ref={canvasRef} className="block h-full w-full" />
 
       {/* Top-left: Gesture badge + Skeleton toggle */}
@@ -353,7 +428,7 @@ export default function App() {
         </button>
       </div>
 
-      {/* Top-right: 2 simple camera source buttons */}
+      {/* Top-right: 2 camera source buttons + Settings gear button */}
       <div className="fixed right-4 top-4 z-20 flex flex-wrap items-center justify-end gap-2">
         <button
           type="button"
@@ -378,6 +453,31 @@ export default function App() {
         >
           Kết nối điện thoại
         </button>
+
+        <button
+          type="button"
+          onClick={() => setSettingsOpen((v) => !v)}
+          title="Cài đặt cử chỉ & hiệu ứng"
+          aria-label="Cài đặt cử chỉ & hiệu ứng"
+          className={`flex h-9 w-9 items-center justify-center rounded-full border backdrop-blur-md transition cursor-pointer ${
+            settingsOpen
+              ? 'border-sky-400/60 bg-sky-500/25 text-sky-100'
+              : 'border-white/20 bg-black/60 text-neutral-200 hover:bg-white/15'
+          }`}
+        >
+          <svg
+            className="h-4 w-4"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+        </button>
       </div>
 
       {/* Empty state center prompt */}
@@ -400,13 +500,133 @@ export default function App() {
         </div>
       )}
 
-      {/* Subtle bottom legend of the 4 fixed gestures */}
-      <div className="pointer-events-none fixed bottom-4 left-1/2 z-10 hidden -translate-x-1/2 items-center gap-4 rounded-full border border-white/10 bg-black/45 px-5 py-1.5 text-xs text-neutral-300 backdrop-blur-md sm:flex">
-        <span>✋ Xòe tay: Hạt sáng</span>
-        <span>✊ Nắm tay: Hút hạt</span>
-        <span>☝️ 1 ngón: Vệt neon</span>
-        <span>✌️ Chữ V: Sóng xung kích</span>
+      {/* Subtle bottom legend of enabled gestures */}
+      <div className="pointer-events-none fixed bottom-4 left-1/2 z-10 hidden max-w-[92vw] -translate-x-1/2 items-center gap-3 overflow-hidden whitespace-nowrap rounded-full border border-white/10 bg-black/45 px-5 py-1.5 text-xs text-neutral-300 backdrop-blur-md lg:flex">
+        {CONFIGURABLE_GESTURES.filter((g) => settings[g].enabled && settings[g].effect !== 'none').map(
+          (g) => {
+            const label = GESTURE_LABELS[g].split(' (')[0];
+            const effLabel =
+              EFFECT_OPTIONS.find((o) => o.value === settings[g].effect)?.label.split(' (')[0] ??
+              '';
+            return (
+              <span key={g}>
+                {label}: <span className="text-white/85">{effLabel}</span>
+              </span>
+            );
+          },
+        )}
       </div>
+
+      {/* Collapsible Settings Drawer */}
+      {settingsOpen && (
+        <aside className="fixed right-4 top-16 bottom-4 z-30 flex w-[calc(100vw-2rem)] max-w-sm flex-col overflow-hidden rounded-2xl border border-white/15 bg-neutral-950/92 shadow-2xl backdrop-blur-xl">
+          <div className="flex items-center justify-between border-b border-white/10 px-4 py-3">
+            <div>
+              <h2 className="text-sm font-semibold text-white">Cài đặt cử chỉ & hiệu ứng</h2>
+              <p className="text-[11px] text-neutral-400">Tự động lưu trên trình duyệt (localStorage)</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(false)}
+              className="rounded-lg px-2 py-1 text-xs text-neutral-300 hover:bg-white/10 cursor-pointer"
+            >
+              Đóng
+            </button>
+          </div>
+
+          <div className="flex-1 space-y-3 overflow-y-auto p-4">
+            {CONFIGURABLE_GESTURES.map((g) => {
+              const cfg = settings[g];
+              return (
+                <div
+                  key={g}
+                  className={`rounded-xl border p-3 transition ${
+                    cfg.enabled
+                      ? 'border-white/12 bg-white/[0.04]'
+                      : 'border-white/5 bg-white/[0.015] opacity-60'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="flex items-center gap-2 text-xs font-medium text-white cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={cfg.enabled}
+                        onChange={(e) => updateGestureSetting(g, 'enabled', e.target.checked)}
+                        className="h-3.5 w-3.5 accent-sky-400"
+                      />
+                      <span>{GESTURE_LABELS[g]}</span>
+                    </label>
+                    <input
+                      type="color"
+                      value={cfg.color}
+                      aria-label={`Màu cho ${GESTURE_LABELS[g]}`}
+                      onChange={(e) => updateGestureSetting(g, 'color', e.target.value)}
+                      className="h-6 w-8 cursor-pointer rounded border border-white/20 bg-transparent p-0"
+                    />
+                  </div>
+
+                  <div className="mt-2.5">
+                    <select
+                      value={cfg.effect}
+                      onChange={(e) =>
+                        updateGestureSetting(g, 'effect', e.target.value as GestureEffectConfig['effect'])
+                      }
+                      className="w-full rounded-lg border border-white/15 bg-neutral-900 px-2.5 py-1.5 text-xs text-white focus:border-sky-400 focus:outline-none"
+                    >
+                      {EFFECT_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="mt-2.5 grid grid-cols-2 gap-3 text-[11px] text-neutral-400">
+                    <label className="flex flex-col gap-1">
+                      <span>Cường độ: {cfg.intensity.toFixed(1)}x</span>
+                      <input
+                        type="range"
+                        min={0.4}
+                        max={2}
+                        step={0.1}
+                        value={cfg.intensity}
+                        onChange={(e) =>
+                          updateGestureSetting(g, 'intensity', Number(e.target.value))
+                        }
+                        className="accent-sky-400"
+                      />
+                    </label>
+                    <label className="flex flex-col gap-1">
+                      <span>Cooldown: {cfg.cooldownMs}ms</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1200}
+                        step={40}
+                        value={cfg.cooldownMs}
+                        onChange={(e) =>
+                          updateGestureSetting(g, 'cooldownMs', Number(e.target.value))
+                        }
+                        className="accent-sky-400"
+                      />
+                    </label>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="border-t border-white/10 p-3">
+            <button
+              type="button"
+              onClick={handleResetSettings}
+              className="w-full rounded-xl border border-white/15 bg-white/10 py-2 text-xs font-medium text-white hover:bg-white/20 cursor-pointer"
+            >
+              Đặt lại mặc định (Reset to Defaults)
+            </button>
+          </div>
+        </aside>
+      )}
 
       {/* QR Code modal for connecting phone */}
       {qrOpen && (
@@ -414,7 +634,7 @@ export default function App() {
           <div className="w-full max-w-sm rounded-2xl border border-white/15 bg-neutral-900 p-6 text-center shadow-2xl">
             <h2 className="text-lg font-semibold text-white">Kết nối camera điện thoại</h2>
             <p className="mt-1 text-xs text-neutral-400">
-              Quét mã QR bằng điện thoại cùng mạng Wi-Fi (phòng <span className="font-mono text-white">{roomId}</span>)
+              Quét mã QR bằng điện thoại (phòng <span className="font-mono text-white">{roomId}</span>)
             </p>
 
             <div className="mx-auto my-5 flex h-60 w-60 items-center justify-center rounded-xl bg-white p-2">

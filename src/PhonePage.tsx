@@ -1,6 +1,36 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { connectAsPhone, type PhoneConnection, type SignalingStatus } from './webrtc';
 
+function getCameraConstraints(mode: 'user' | 'environment'): MediaStreamConstraints {
+  return {
+    video: {
+      facingMode: { ideal: mode },
+      width: { ideal: 640 },
+      height: { ideal: 480 },
+      frameRate: { ideal: 24, max: 30 },
+    },
+    audio: false,
+  };
+}
+
+function getCameraErrorMessage(err: unknown, isSwitch: boolean): string {
+  const name = err instanceof Error ? err.name : '';
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+    return 'Bạn chưa cấp quyền camera. Hãy cho phép camera trong cài đặt trình duyệt.';
+  }
+  if (name === 'NotFoundError' || name === 'OverconstrainedError') {
+    return isSwitch
+      ? 'Thiết bị không tìm thấy camera khác để chuyển đổi (có thể chỉ có 1 camera).'
+      : 'Không tìm thấy camera trên thiết bị này.';
+  }
+  if (name === 'NotReadableError') {
+    return 'Camera đang được ứng dụng khác sử dụng. Hãy thử lại sau vài giây.';
+  }
+  return isSwitch
+    ? 'Không thể đổi camera. Vui lòng thử lại.'
+    : 'Không thể mở camera. Vui lòng cấp quyền camera trên trình duyệt.';
+}
+
 export default function PhonePage() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -13,6 +43,7 @@ export default function PhonePage() {
 
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('environment');
   const [cameraActive, setCameraActive] = useState(false);
+  const [isSwitching, setIsSwitching] = useState(false);
   const [status, setStatus] = useState<SignalingStatus>('waiting');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -39,66 +70,112 @@ export default function PhonePage() {
     };
   }, [room]);
 
-  const startCameraWithMode = async (mode: 'user' | 'environment') => {
+  const attachPreview = async (stream: MediaStream) => {
+    if (!videoRef.current) return;
+    videoRef.current.srcObject = stream;
+    try {
+      await videoRef.current.play();
+    } catch {
+      // Ignore autoplay errors triggered during rapid switch
+    }
+  };
+
+  const stopCurrentStream = () => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+  };
+
+  const startCameraWithMode = async (mode: 'user' | 'environment', isSwitch = false) => {
     setErrorMsg(null);
 
     if (!navigator.mediaDevices?.getUserMedia) {
       setErrorMsg(
-        'Trình duyệt chặn camera do chưa có HTTPS. Hãy mở bằng HTTPS (xem hướng dẫn trong README.md).',
+        'Trình duyệt chặn camera do chưa có HTTPS. Hãy mở bằng HTTPS để sử dụng camera điện thoại.',
       );
       return;
     }
 
+    const previousMode = facingMode;
+    setIsSwitching(true);
+
     try {
-      const nextStream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: mode }, width: { ideal: 1280 }, height: { ideal: 720 } },
-        audio: false,
-      });
+      // Stop old track BEFORE requesting new stream (required on iOS Safari & many Android phones)
+      stopCurrentStream();
 
-      const oldStream = streamRef.current;
+      const nextStream = await navigator.mediaDevices.getUserMedia(getCameraConstraints(mode));
       streamRef.current = nextStream;
-
-      if (videoRef.current) {
-        videoRef.current.srcObject = nextStream;
-        await videoRef.current.play();
-      }
+      setFacingMode(mode);
+      await attachPreview(nextStream);
 
       const newVideoTrack = nextStream.getVideoTracks()[0];
-      if (cameraActive && newVideoTrack) {
-        await connRef.current?.replaceVideoTrack(newVideoTrack);
+      if (isSwitch && newVideoTrack) {
+        const replaced = await connRef.current?.replaceVideoTrack(newVideoTrack);
+        if (!replaced) {
+          await connRef.current?.sendOffer(nextStream);
+        }
       } else {
         await connRef.current?.sendOffer(nextStream);
       }
 
-      oldStream?.getTracks().forEach((t) => t.stop());
       setCameraActive(true);
-    } catch {
-      setErrorMsg('Không thể mở camera. Vui lòng cấp quyền camera trên trình duyệt.');
+    } catch (err) {
+      setErrorMsg(getCameraErrorMessage(err, isSwitch));
+
+      // Attempt to restore previous camera if switching failed
+      if (isSwitch) {
+        try {
+          const fallbackStream = await navigator.mediaDevices.getUserMedia(
+            getCameraConstraints(previousMode),
+          );
+          streamRef.current = fallbackStream;
+          setFacingMode(previousMode);
+          await attachPreview(fallbackStream);
+          const fallbackTrack = fallbackStream.getVideoTracks()[0];
+          if (fallbackTrack) {
+            const replaced = await connRef.current?.replaceVideoTrack(fallbackTrack);
+            if (!replaced) {
+              await connRef.current?.sendOffer(fallbackStream);
+            }
+          }
+          setCameraActive(true);
+        } catch {
+          setCameraActive(false);
+        }
+      }
+    } finally {
+      setIsSwitching(false);
     }
   };
 
   const handleStartCamera = () => {
-    void startCameraWithMode(facingMode);
+    if (isSwitching) return;
+    void startCameraWithMode(facingMode, false);
   };
 
   const handleSwitchCamera = () => {
+    if (isSwitching) return;
     const nextMode = facingMode === 'user' ? 'environment' : 'user';
-    setFacingMode(nextMode);
-    if (cameraActive) {
-      void startCameraWithMode(nextMode);
+    if (!cameraActive) {
+      setFacingMode(nextMode);
+      return;
     }
+    void startCameraWithMode(nextMode, true);
   };
 
   const isConnected = status === 'connected';
 
   return (
     <div className="relative flex h-screen w-screen flex-col items-center justify-between bg-neutral-950 p-6 text-white">
-      {/* Live preview */}
+      {/* Live preview: only mirror horizontally on front ('user') camera */}
       <video
         ref={videoRef}
         playsInline
         muted
-        className={`absolute inset-0 h-full w-full object-cover ${facingMode === 'user' ? '-scale-x-100' : ''}`}
+        className={`absolute inset-0 h-full w-full object-cover transition-transform duration-200 ${
+          facingMode === 'user' ? '-scale-x-100' : 'scale-x-100'
+        }`}
       />
       <div className="absolute inset-0 bg-black/35" />
 
@@ -125,17 +202,30 @@ export default function PhonePage() {
         <button
           type="button"
           onClick={handleStartCamera}
-          className="w-full rounded-2xl bg-sky-500 py-3.5 text-base font-semibold text-neutral-950 shadow-lg active:scale-[0.99] cursor-pointer"
+          disabled={isSwitching}
+          className="w-full rounded-2xl bg-sky-500 py-3.5 text-base font-semibold text-neutral-950 shadow-lg transition active:scale-[0.99] disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
         >
-          {cameraActive ? 'Camera đang chạy' : 'Bắt đầu Camera'}
+          {isSwitching
+            ? 'Đang chuyển camera...'
+            : cameraActive
+              ? 'Camera đang chạy'
+              : 'Bắt đầu Camera'}
         </button>
 
         <button
           type="button"
           onClick={handleSwitchCamera}
-          className="w-full rounded-2xl border border-white/20 bg-black/65 py-3 text-sm font-medium text-white backdrop-blur-md active:scale-[0.99] cursor-pointer"
+          disabled={isSwitching}
+          className="flex w-full items-center justify-center gap-2 rounded-2xl border border-white/20 bg-black/65 py-3 text-sm font-medium text-white backdrop-blur-md transition active:scale-[0.99] disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
         >
-          Đổi cam trước/sau ({facingMode === 'user' ? 'Cam trước' : 'Cam sau'})
+          {isSwitching ? (
+            <>
+              <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-white/30 border-t-white" />
+              <span>Đang đổi camera...</span>
+            </>
+          ) : (
+            <span>Đổi cam trước/sau ({facingMode === 'user' ? 'Cam trước' : 'Cam sau'})</span>
+          )}
         </button>
       </div>
     </div>
