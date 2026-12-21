@@ -1,9 +1,6 @@
-import {
-  CONFIGURABLE_GESTURES,
-  getPalmCenter,
-  type ConfigurableGesture,
-  type HandDetection,
-} from './handTracker';
+import { BUILTIN_GESTURES, getPalmCenter, type HandDetection } from './handTracker';
+import { getMediaAssetUrl } from './mediaStore';
+import type { AudioTriggerMode } from './audioEngine';
 
 export type EffectType =
   | 'particles'
@@ -12,7 +9,11 @@ export type EffectType =
   | 'shockwave'
   | 'fireworks'
   | 'aurora'
+  | 'custom_particle'
+  | 'custom_media'
   | 'none';
+
+export type ParticleShape = 'circle' | 'star' | 'square' | 'ring';
 
 export const EFFECT_OPTIONS: Array<{ value: EffectType; label: string }> = [
   { value: 'particles', label: 'Hạt sáng (Particles)' },
@@ -21,7 +22,16 @@ export const EFFECT_OPTIONS: Array<{ value: EffectType; label: string }> = [
   { value: 'shockwave', label: 'Sóng xung kích (Shockwave)' },
   { value: 'fireworks', label: 'Pháo hoa (Fireworks)' },
   { value: 'aurora', label: 'Cực quang (Aurora Burst)' },
+  { value: 'custom_particle', label: 'Hạt tùy chỉnh (Shape/Speed)' },
+  { value: 'custom_media', label: 'Ảnh / GIF / Video tải lên' },
   { value: 'none', label: 'Không có (None)' },
+];
+
+export const PARTICLE_SHAPES: Array<{ value: ParticleShape; label: string }> = [
+  { value: 'circle', label: 'Tròn (Circle)' },
+  { value: 'star', label: 'Sao (Star)' },
+  { value: 'square', label: 'Vuông (Square)' },
+  { value: 'ring', label: 'Nhẫn (Ring)' },
 ];
 
 export interface GestureEffectConfig {
@@ -29,20 +39,37 @@ export interface GestureEffectConfig {
   effect: EffectType;
   color: string;
   intensity: number; // 0.4 - 2.0
-  cooldownMs: number; // 0 - 1200
+  cooldownMs: number; // 0 - 2000
+  // Custom particle preset options
+  particleShape?: ParticleShape;
+  particleSpeed?: number; // 0.5 - 2.5
+  particleSize?: number; // 0.5 - 2.5
+  // Custom uploaded visual media (stored in IndexedDB)
+  mediaAssetId?: string;
+  mediaName?: string;
+  mediaMime?: string;
+  mediaScale?: number; // 0.4 - 2.2
+  // Custom uploaded audio (stored in IndexedDB)
+  audioAssetId?: string;
+  audioName?: string;
+  audioMime?: string;
+  audioVolume?: number; // 0 - 1
+  audioMode?: AudioTriggerMode;
 }
 
-export type GestureSettings = Record<ConfigurableGesture, GestureEffectConfig>;
+export type GestureSettings = Record<string, GestureEffectConfig>;
 
-export const SETTINGS_STORAGE_KEY = 'gesture-canvas-settings-v1';
+export const SETTINGS_STORAGE_KEY = 'gesture-canvas-settings-v2';
 
-export const DEFAULT_SETTINGS: GestureSettings = {
+export const DEFAULT_BUILTIN_SETTINGS: Record<string, GestureEffectConfig> = {
   open_palm: {
     enabled: true,
     effect: 'particles',
     color: '#38bdf8',
     intensity: 1,
     cooldownMs: 0,
+    audioVolume: 0.8,
+    audioMode: 'once',
   },
   fist: {
     enabled: true,
@@ -50,6 +77,8 @@ export const DEFAULT_SETTINGS: GestureSettings = {
     color: '#fb923c',
     intensity: 1,
     cooldownMs: 0,
+    audioVolume: 0.8,
+    audioMode: 'hold',
   },
   pointing_up: {
     enabled: true,
@@ -57,6 +86,8 @@ export const DEFAULT_SETTINGS: GestureSettings = {
     color: '#a855f7',
     intensity: 1,
     cooldownMs: 0,
+    audioVolume: 0.8,
+    audioMode: 'once',
   },
   victory: {
     enabled: true,
@@ -64,6 +95,8 @@ export const DEFAULT_SETTINGS: GestureSettings = {
     color: '#22d3ee',
     intensity: 1,
     cooldownMs: 220,
+    audioVolume: 0.8,
+    audioMode: 'once',
   },
   thumbs_up: {
     enabled: true,
@@ -71,6 +104,8 @@ export const DEFAULT_SETTINGS: GestureSettings = {
     color: '#facc15',
     intensity: 1.1,
     cooldownMs: 420,
+    audioVolume: 0.8,
+    audioMode: 'once',
   },
   pinch: {
     enabled: true,
@@ -78,54 +113,76 @@ export const DEFAULT_SETTINGS: GestureSettings = {
     color: '#34d399',
     intensity: 1,
     cooldownMs: 120,
+    audioVolume: 0.8,
+    audioMode: 'once',
   },
 };
 
+export function createDefaultCustomEffectConfig(): GestureEffectConfig {
+  return {
+    enabled: true,
+    effect: 'fireworks',
+    color: '#f472b6',
+    intensity: 1.1,
+    cooldownMs: 360,
+    particleShape: 'star',
+    particleSpeed: 1.2,
+    particleSize: 1.2,
+    mediaScale: 1,
+    audioVolume: 0.8,
+    audioMode: 'once',
+  };
+}
+
 export function cloneDefaultSettings(): GestureSettings {
-  const out = {} as GestureSettings;
-  for (const g of CONFIGURABLE_GESTURES) {
-    out[g] = { ...DEFAULT_SETTINGS[g] };
+  const out: GestureSettings = {};
+  for (const g of BUILTIN_GESTURES) {
+    out[g] = { ...DEFAULT_BUILTIN_SETTINGS[g] };
   }
   return out;
 }
 
 export function loadSettings(): GestureSettings {
-  const defaults = cloneDefaultSettings();
+  const out = cloneDefaultSettings();
   try {
-    const raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
-    if (!raw) return defaults;
-    const parsed = JSON.parse(raw) as Partial<Record<ConfigurableGesture, Partial<GestureEffectConfig>>>;
-    for (const g of CONFIGURABLE_GESTURES) {
-      const saved = parsed[g];
-      if (!saved) continue;
+    const raw =
+      window.localStorage.getItem(SETTINGS_STORAGE_KEY) ??
+      window.localStorage.getItem('gesture-canvas-settings-v1');
+    if (!raw) return out;
+    const parsed = JSON.parse(raw) as Record<string, Partial<GestureEffectConfig>>;
+    for (const [key, saved] of Object.entries(parsed)) {
+      if (!saved || typeof saved !== 'object') continue;
+      const base = out[key] ?? createDefaultCustomEffectConfig();
       const validEffect = EFFECT_OPTIONS.some((o) => o.value === saved.effect)
         ? (saved.effect as EffectType)
-        : defaults[g].effect;
-      defaults[g] = {
-        enabled: typeof saved.enabled === 'boolean' ? saved.enabled : defaults[g].enabled,
+        : base.effect;
+      out[key] = {
+        ...base,
+        ...saved,
+        enabled: typeof saved.enabled === 'boolean' ? saved.enabled : base.enabled,
         effect: validEffect,
-        color: typeof saved.color === 'string' ? saved.color : defaults[g].color,
+        color: typeof saved.color === 'string' ? saved.color : base.color,
         intensity:
           typeof saved.intensity === 'number'
             ? Math.min(2, Math.max(0.4, saved.intensity))
-            : defaults[g].intensity,
+            : base.intensity,
         cooldownMs:
           typeof saved.cooldownMs === 'number'
-            ? Math.min(1200, Math.max(0, saved.cooldownMs))
-            : defaults[g].cooldownMs,
+            ? Math.min(2000, Math.max(0, saved.cooldownMs))
+            : base.cooldownMs,
       };
     }
   } catch {
-    // Ignore invalid stored JSON
+    // Ignore invalid JSON
   }
-  return defaults;
+  return out;
 }
 
 export function saveSettings(settings: GestureSettings): void {
   try {
     window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
   } catch {
-    // Ignore storage quota errors
+    // Ignore quota errors
   }
 }
 
@@ -140,6 +197,8 @@ interface Particle {
   life: number;
   maxLife: number;
   gravity: number;
+  shape: ParticleShape;
+  rotation: number;
 }
 
 interface TrailPoint {
@@ -169,10 +228,21 @@ interface AuroraOrb {
   life: number;
 }
 
+interface MediaBurst {
+  assetId: string;
+  x: number;
+  y: number;
+  vy: number;
+  scale: number;
+  life: number;
+  maxLife: number;
+}
+
 const MAX_PARTICLES = 240;
 const MAX_TRAIL = 56;
 const MAX_SHOCKWAVES = 18;
 const MAX_AURORA = 14;
+const MAX_MEDIA_BURSTS = 8;
 
 function hexToHue(hex: string): number {
   const clean = hex.replace('#', '');
@@ -191,19 +261,65 @@ function hexToHue(hex: string): number {
   return (h * 60 + 360) % 360;
 }
 
+function drawStar(ctx: CanvasRenderingContext2D, x: number, y: number, r: number): void {
+  const spikes = 5;
+  const innerR = r * 0.48;
+  ctx.beginPath();
+  for (let i = 0; i < spikes * 2; i++) {
+    const rad = i % 2 === 0 ? r : innerR;
+    const angle = (Math.PI / spikes) * i - Math.PI / 2;
+    const px = x + Math.cos(angle) * rad;
+    const py = y + Math.sin(angle) * rad;
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+  ctx.fill();
+}
+
 export class EffectsEngine {
   private particles: Particle[] = [];
   private trail: TrailPoint[] = [];
   private shockwaves: Shockwave[] = [];
   private auroras: AuroraOrb[] = [];
-  private lastTriggerMap: Partial<Record<ConfigurableGesture, number>> = {};
+  private mediaBursts: MediaBurst[] = [];
+  private lastTriggerMap = new Map<string, number>();
+
+  // Cached decoded media elements loaded lazily from IndexedDB
+  private mediaElements = new Map<string, HTMLImageElement | HTMLVideoElement>();
+  private mediaLoading = new Set<string>();
 
   clear(): void {
     this.particles = [];
     this.trail = [];
     this.shockwaves = [];
     this.auroras = [];
-    this.lastTriggerMap = {};
+    this.mediaBursts = [];
+    this.lastTriggerMap.clear();
+  }
+
+  private async ensureMediaElement(assetId: string): Promise<void> {
+    if (this.mediaElements.has(assetId) || this.mediaLoading.has(assetId)) return;
+    this.mediaLoading.add(assetId);
+    try {
+      const meta = await getMediaAssetUrl(assetId);
+      if (!meta) return;
+      if (meta.mimeType.startsWith('video/')) {
+        const video = document.createElement('video');
+        video.src = meta.url;
+        video.loop = true;
+        video.muted = true;
+        video.playsInline = true;
+        void video.play().catch(() => {});
+        this.mediaElements.set(assetId, video);
+      } else {
+        const img = new Image();
+        img.src = meta.url;
+        this.mediaElements.set(assetId, img);
+      }
+    } finally {
+      this.mediaLoading.delete(assetId);
+    }
   }
 
   private spawnParticle(
@@ -215,6 +331,7 @@ export class EffectsEngine {
     sizeBase = 2.4,
     gravity = 0,
     maxLifeBase = 48,
+    shape: ParticleShape = 'circle',
   ): void {
     if (this.particles.length >= MAX_PARTICLES) {
       this.particles.shift();
@@ -233,6 +350,8 @@ export class EffectsEngine {
       life: maxLife,
       maxLife,
       gravity,
+      shape,
+      rotation: Math.random() * Math.PI * 2,
     });
   }
 
@@ -253,14 +372,203 @@ export class EffectsEngine {
     }
   }
 
-  private canTrigger(gesture: ConfigurableGesture, cooldownMs: number, now: number): boolean {
+  private canTrigger(gestureId: string, cooldownMs: number, now: number): boolean {
     if (cooldownMs <= 0) return true;
-    const last = this.lastTriggerMap[gesture] ?? 0;
+    const last = this.lastTriggerMap.get(gestureId) ?? 0;
     if (now - last >= cooldownMs) {
-      this.lastTriggerMap[gesture] = now;
+      this.lastTriggerMap.set(gestureId, now);
       return true;
     }
     return false;
+  }
+
+  private triggerEffectAt(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    gestureId: string,
+    cfg: GestureEffectConfig,
+    px: number,
+    py: number,
+    now: number,
+    force = false,
+  ): void {
+    const baseHue = hexToHue(cfg.color);
+    const power = cfg.intensity;
+
+    if (cfg.effect === 'particles') {
+      if (force || this.canTrigger(gestureId, cfg.cooldownMs, now)) {
+        const count = Math.max(1, Math.round((force ? 22 : 5) * power));
+        for (let i = 0; i < count; i++) {
+          this.spawnParticle(px, py, 1.8 * power, 5.4 * power, (baseHue + Math.random() * 45) % 360);
+        }
+      }
+      const glow = ctx.createRadialGradient(px, py, 6, px, py, 105 * power);
+      glow.addColorStop(0, `hsla(${baseHue}, 95%, 65%, 0.30)`);
+      glow.addColorStop(1, `hsla(${baseHue}, 95%, 65%, 0)`);
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(px, py, 105 * power, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (cfg.effect === 'custom_particle') {
+      if (force || this.canTrigger(gestureId, cfg.cooldownMs, now)) {
+        const speedMul = cfg.particleSpeed ?? 1;
+        const sizeMul = cfg.particleSize ?? 1;
+        const shape = cfg.particleShape ?? 'star';
+        const count = Math.max(1, Math.round((force ? 24 : 5) * power));
+        for (let i = 0; i < count; i++) {
+          this.spawnParticle(
+            px,
+            py,
+            1.6 * power * speedMul,
+            5.2 * power * speedMul,
+            (baseHue + Math.random() * 40) % 360,
+            2.8 * sizeMul,
+            shape === 'star' ? 0.03 : 0,
+            50,
+            shape,
+          );
+        }
+      }
+    } else if (cfg.effect === 'custom_media') {
+      if (cfg.mediaAssetId) {
+        void this.ensureMediaElement(cfg.mediaAssetId);
+        if (force || this.canTrigger(gestureId, Math.max(250, cfg.cooldownMs), now)) {
+          if (this.mediaBursts.length >= MAX_MEDIA_BURSTS) {
+            this.mediaBursts.shift();
+          }
+          this.mediaBursts.push({
+            assetId: cfg.mediaAssetId,
+            x: px,
+            y: py,
+            vy: -0.9,
+            scale: cfg.mediaScale ?? 1,
+            life: 95,
+            maxLife: 95,
+          });
+        }
+      }
+    } else if (cfg.effect === 'vortex') {
+      this.seedAmbient(width, height, baseHue, force ? 24 : 5);
+      for (const p of this.particles) {
+        const dx = px - p.x;
+        const dy = py - p.y;
+        const d = Math.hypot(dx, dy) + 1;
+        const pull = Math.min(3.2 * power, (165 * power) / d);
+        p.vx += (dx / d) * pull * 0.44;
+        p.vy += (dy / d) * pull * 0.44;
+        p.vx *= 0.94;
+        p.vy *= 0.94;
+        if (p.life < 20) p.life = 20;
+      }
+      const glow = ctx.createRadialGradient(px, py, 4, px, py, 95 * power);
+      glow.addColorStop(0, `hsla(${baseHue}, 95%, 62%, 0.50)`);
+      glow.addColorStop(0.5, `hsla(${(baseHue + 320) % 360}, 90%, 55%, 0.22)`);
+      glow.addColorStop(1, `hsla(${baseHue}, 90%, 55%, 0)`);
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(px, py, 95 * power, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (cfg.effect === 'neon_trail') {
+      if (force) {
+        // Draw a quick synthetic swirl when clicking Test
+        for (let i = 0; i < 18; i++) {
+          const angle = (i / 18) * Math.PI * 2;
+          this.trail.push({
+            x: px + Math.cos(angle) * 65,
+            y: py + Math.sin(angle) * 45,
+            life: 1,
+            hue: (baseHue + i * 8) % 360,
+            widthScale: power,
+          });
+          if (this.trail.length > MAX_TRAIL) this.trail.shift();
+        }
+      } else if (this.canTrigger(gestureId, cfg.cooldownMs, now)) {
+        this.trail.push({
+          x: px,
+          y: py,
+          life: 1,
+          hue: (baseHue + ((now * 0.04) % 35)) % 360,
+          widthScale: power,
+        });
+        if (this.trail.length > MAX_TRAIL) this.trail.shift();
+      }
+    } else if (cfg.effect === 'shockwave') {
+      if (force || this.canTrigger(gestureId, cfg.cooldownMs, now)) {
+        if (this.shockwaves.length >= MAX_SHOCKWAVES) this.shockwaves.shift();
+        this.shockwaves.push({
+          x: px,
+          y: py,
+          radius: 14,
+          maxRadius: Math.min(width, height) * 0.44 * Math.min(1.4, power),
+          hue: (baseHue + ((now * 0.12) % 90)) % 360,
+          alpha: 1,
+          speed: 6.8 * (0.75 + 0.35 * power),
+        });
+        const sparks = Math.round(5 * power);
+        for (let i = 0; i < sparks; i++) {
+          this.spawnParticle(px, py, 2, 5 * power, (baseHue + i * 32) % 360);
+        }
+      }
+    } else if (cfg.effect === 'fireworks') {
+      if (force || this.canTrigger(gestureId, cfg.cooldownMs, now)) {
+        const burstCount = Math.min(36, Math.round(22 * power));
+        const burstHue = (baseHue + Math.random() * 50) % 360;
+        for (let i = 0; i < burstCount; i++) {
+          this.spawnParticle(
+            px,
+            py,
+            2.6 * power,
+            7.8 * power,
+            (burstHue + (i % 3) * 28) % 360,
+            2.8,
+            0.09,
+            42,
+          );
+        }
+        if (this.shockwaves.length >= MAX_SHOCKWAVES) this.shockwaves.shift();
+        this.shockwaves.push({
+          x: px,
+          y: py,
+          radius: 8,
+          maxRadius: 110 * power,
+          hue: burstHue,
+          alpha: 0.9,
+          speed: 5.5,
+        });
+      }
+    } else if (cfg.effect === 'aurora') {
+      if (force || this.canTrigger(gestureId, cfg.cooldownMs, now)) {
+        if (this.auroras.length >= MAX_AURORA) this.auroras.shift();
+        this.auroras.push({
+          x: px,
+          y: py,
+          radius: 18,
+          maxRadius: 155 * power,
+          hue: (baseHue + Math.sin(now * 0.004) * 45 + 360) % 360,
+          life: 1,
+        });
+        this.spawnParticle(px, py, 0.6, 2.2 * power, (baseHue + 30) % 360, 2.6, -0.02, 55);
+      }
+    }
+  }
+
+  /**
+   * Immediately trigger a gesture's visual effect at canvas center (used by the Test button).
+   */
+  triggerTest(
+    gestureId: string,
+    cfg: GestureEffectConfig,
+    width: number,
+    height: number,
+    now: number,
+  ): void {
+    const tempCanvas = document.createElement('canvas');
+    tempCanvas.width = 1;
+    tempCanvas.height = 1;
+    const dummyCtx = tempCanvas.getContext('2d');
+    if (!dummyCtx) return;
+    this.triggerEffectAt(dummyCtx, width, height, gestureId, cfg, width / 2, height / 2, now, true);
   }
 
   updateAndRender(
@@ -275,149 +583,80 @@ export class EffectsEngine {
     const toX = (nx: number) => (mirrored ? (1 - nx) * width : nx * width);
     const toY = (ny: number) => ny * height;
 
-    // Trigger mapped effects for each detected hand
     for (const hand of hands) {
       if (hand.gesture === 'none') continue;
       const cfg = settings[hand.gesture];
       if (!cfg || !cfg.enabled || cfg.effect === 'none') continue;
 
-      const baseHue = hexToHue(cfg.color);
-      const power = cfg.intensity;
-      const palm = getPalmCenter(hand.landmarks);
-      const px = toX(palm.x);
-      const py = toY(palm.y);
-
-      if (cfg.effect === 'particles') {
-        if (this.canTrigger(hand.gesture, cfg.cooldownMs, now)) {
-          const count = Math.max(1, Math.round(5 * power));
-          for (let i = 0; i < count; i++) {
-            this.spawnParticle(
-              px,
-              py,
-              1.8 * power,
-              5.4 * power,
-              (baseHue + Math.random() * 45) % 360,
-            );
-          }
-        }
-        const glow = ctx.createRadialGradient(px, py, 6, px, py, 105 * power);
-        glow.addColorStop(0, `hsla(${baseHue}, 95%, 65%, 0.30)`);
-        glow.addColorStop(1, `hsla(${baseHue}, 95%, 65%, 0)`);
-        ctx.fillStyle = glow;
-        ctx.beginPath();
-        ctx.arc(px, py, 105 * power, 0, Math.PI * 2);
-        ctx.fill();
-      } else if (cfg.effect === 'vortex') {
-        this.seedAmbient(width, height, baseHue, 5);
-        for (const p of this.particles) {
-          const dx = px - p.x;
-          const dy = py - p.y;
-          const d = Math.hypot(dx, dy) + 1;
-          const pull = Math.min(3.2 * power, (165 * power) / d);
-          p.vx += (dx / d) * pull * 0.44;
-          p.vy += (dy / d) * pull * 0.44;
-          p.vx *= 0.94;
-          p.vy *= 0.94;
-          if (p.life < 20) p.life = 20;
-        }
-        const glow = ctx.createRadialGradient(px, py, 4, px, py, 95 * power);
-        glow.addColorStop(0, `hsla(${baseHue}, 95%, 62%, 0.50)`);
-        glow.addColorStop(0.5, `hsla(${(baseHue + 320) % 360}, 90%, 55%, 0.22)`);
-        glow.addColorStop(1, `hsla(${baseHue}, 90%, 55%, 0)`);
-        ctx.fillStyle = glow;
-        ctx.beginPath();
-        ctx.arc(px, py, 95 * power, 0, Math.PI * 2);
-        ctx.fill();
-      } else if (cfg.effect === 'neon_trail') {
-        if (this.canTrigger(hand.gesture, cfg.cooldownMs, now)) {
-          const tip = hand.landmarks[8];
-          this.trail.push({
-            x: toX(tip.x),
-            y: toY(tip.y),
-            life: 1,
-            hue: (baseHue + ((now * 0.04) % 35)) % 360,
-            widthScale: power,
-          });
-          if (this.trail.length > MAX_TRAIL) {
-            this.trail.shift();
-          }
-        }
+      let px: number;
+      let py: number;
+      if (cfg.effect === 'neon_trail') {
+        const tip = hand.landmarks[8];
+        px = toX(tip.x);
+        py = toY(tip.y);
       } else if (cfg.effect === 'shockwave') {
-        if (this.canTrigger(hand.gesture, cfg.cooldownMs, now)) {
-          const idxTip = hand.landmarks[8];
-          const midTip = hand.landmarks[12];
-          const rx = (toX(idxTip.x) + toX(midTip.x)) / 2;
-          const ry = (toY(idxTip.y) + toY(midTip.y)) / 2;
-          if (this.shockwaves.length >= MAX_SHOCKWAVES) this.shockwaves.shift();
-          this.shockwaves.push({
-            x: rx,
-            y: ry,
-            radius: 14,
-            maxRadius: Math.min(width, height) * 0.44 * Math.min(1.4, power),
-            hue: (baseHue + ((now * 0.12) % 90)) % 360,
-            alpha: 1,
-            speed: 6.8 * (0.75 + 0.35 * power),
-          });
-          const sparks = Math.round(5 * power);
-          for (let i = 0; i < sparks; i++) {
-            this.spawnParticle(rx, ry, 2, 5 * power, (baseHue + i * 32) % 360);
-          }
-        }
+        const a = hand.landmarks[8];
+        const b = hand.landmarks[12];
+        px = (toX(a.x) + toX(b.x)) / 2;
+        py = (toY(a.y) + toY(b.y)) / 2;
       } else if (cfg.effect === 'fireworks') {
-        if (this.canTrigger(hand.gesture, cfg.cooldownMs, now)) {
-          const tip = hand.landmarks[4];
-          const fx = toX(tip.x);
-          const fy = toY(tip.y);
-          const burstCount = Math.min(36, Math.round(20 * power));
-          const burstHue = (baseHue + Math.random() * 50) % 360;
-          for (let i = 0; i < burstCount; i++) {
-            this.spawnParticle(
-              fx,
-              fy,
-              2.6 * power,
-              7.8 * power,
-              (burstHue + (i % 3) * 28) % 360,
-              2.8,
-              0.09,
-              42,
-            );
-          }
-          if (this.shockwaves.length >= MAX_SHOCKWAVES) this.shockwaves.shift();
-          this.shockwaves.push({
-            x: fx,
-            y: fy,
-            radius: 8,
-            maxRadius: 110 * power,
-            hue: burstHue,
-            alpha: 0.9,
-            speed: 5.5,
-          });
-        }
+        const tip = hand.landmarks[4];
+        px = toX(tip.x);
+        py = toY(tip.y);
       } else if (cfg.effect === 'aurora') {
-        if (this.canTrigger(hand.gesture, cfg.cooldownMs, now)) {
-          const thumbTip = hand.landmarks[4];
-          const indexTip = hand.landmarks[8];
-          const ax = (toX(thumbTip.x) + toX(indexTip.x)) / 2;
-          const ay = (toY(thumbTip.y) + toY(indexTip.y)) / 2;
-          if (this.auroras.length >= MAX_AURORA) this.auroras.shift();
-          this.auroras.push({
-            x: ax,
-            y: ay,
-            radius: 18,
-            maxRadius: 155 * power,
-            hue: (baseHue + Math.sin(now * 0.004) * 45 + 360) % 360,
-            life: 1,
-          });
-          this.spawnParticle(ax, ay, 0.6, 2.2 * power, (baseHue + 30) % 360, 2.6, -0.02, 55);
-        }
+        const a = hand.landmarks[4];
+        const b = hand.landmarks[8];
+        px = (toX(a.x) + toX(b.x)) / 2;
+        py = (toY(a.y) + toY(b.y)) / 2;
+      } else {
+        const palm = getPalmCenter(hand.landmarks);
+        px = toX(palm.x);
+        py = toY(palm.y);
       }
+
+      this.triggerEffectAt(ctx, width, height, hand.gesture, cfg, px, py, now, false);
     }
 
-    // Additive pass without expensive shadowBlur calls inside loops
+    // Draw custom uploaded media bursts (normal composite mode so images/GIFs/videos stay crisp)
+    for (let i = this.mediaBursts.length - 1; i >= 0; i--) {
+      const b = this.mediaBursts[i];
+      b.y += b.vy;
+      b.life -= 1;
+      if (b.life <= 0) {
+        this.mediaBursts.splice(i, 1);
+        continue;
+      }
+      const el = this.mediaElements.get(b.assetId);
+      if (!el) continue;
+
+      const t = b.life / b.maxLife;
+      const alpha = t < 0.25 ? t / 0.25 : 1;
+      const pop = t > 0.85 ? 0.65 + ((1 - t) / 0.15) * 0.35 : 1;
+      const baseSize = 180 * b.scale * pop;
+
+      let drawW = baseSize;
+      let drawH = baseSize;
+      if (el instanceof HTMLImageElement && el.naturalWidth > 0 && el.naturalHeight > 0) {
+        const ratio = el.naturalWidth / el.naturalHeight;
+        if (ratio >= 1) drawH = baseSize / ratio;
+        else drawW = baseSize * ratio;
+      } else if (el instanceof HTMLVideoElement && el.videoWidth > 0 && el.videoHeight > 0) {
+        const ratio = el.videoWidth / el.videoHeight;
+        if (ratio >= 1) drawH = baseSize / ratio;
+        else drawW = baseSize * ratio;
+      }
+
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+      ctx.drawImage(el, b.x - drawW / 2, b.y - drawH / 2, drawW, drawH);
+      ctx.restore();
+    }
+
+    // Additive pass without expensive shadowBlur inside tight loops
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
 
-    // Aurora burst orbs (layered soft radial gradients)
+    // Aurora burst orbs
     for (let i = this.auroras.length - 1; i >= 0; i--) {
       const a = this.auroras[i];
       a.radius += (a.maxRadius - a.radius) * 0.06;
@@ -436,7 +675,7 @@ export class EffectsEngine {
       ctx.fill();
     }
 
-    // Particles (layered alpha core + halo, no shadowBlur)
+    // Particles (supports circle, star, square, ring shapes with layered halo)
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const p = this.particles[i];
       p.vy += p.gravity;
@@ -453,19 +692,37 @@ export class EffectsEngine {
       }
 
       const r = p.size * (0.45 + 0.55 * p.alpha);
-      // Soft outer halo
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, r * 2.1, 0, Math.PI * 2);
-      ctx.fillStyle = `hsla(${p.hue}, 95%, 62%, ${p.alpha * 0.24})`;
-      ctx.fill();
-      // Bright inner core
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
-      ctx.fillStyle = `hsla(${p.hue}, 100%, 78%, ${p.alpha * 0.92})`;
-      ctx.fill();
+
+      if (p.shape === 'circle') {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, r * 2.1, 0, Math.PI * 2);
+        ctx.fillStyle = `hsla(${p.hue}, 95%, 62%, ${p.alpha * 0.24})`;
+        ctx.fill();
+
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+        ctx.fillStyle = `hsla(${p.hue}, 100%, 78%, ${p.alpha * 0.92})`;
+        ctx.fill();
+      } else if (p.shape === 'star') {
+        ctx.fillStyle = `hsla(${p.hue}, 100%, 76%, ${p.alpha * 0.9})`;
+        drawStar(ctx, p.x, p.y, r * 1.9);
+      } else if (p.shape === 'square') {
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.rotation + (1 - p.alpha) * 2.4);
+        ctx.fillStyle = `hsla(${p.hue}, 98%, 72%, ${p.alpha * 0.9})`;
+        ctx.fillRect(-r, -r, r * 2, r * 2);
+        ctx.restore();
+      } else if (p.shape === 'ring') {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, r * 1.7, 0, Math.PI * 2);
+        ctx.strokeStyle = `hsla(${p.hue}, 98%, 72%, ${p.alpha * 0.9})`;
+        ctx.lineWidth = Math.max(1.5, r * 0.45);
+        ctx.stroke();
+      }
     }
 
-    // Neon ribbon trail (layered outer glow + crisp core)
+    // Neon ribbon trail
     for (let i = this.trail.length - 1; i >= 0; i--) {
       this.trail[i].life -= 0.025;
       if (this.trail[i].life <= 0) {

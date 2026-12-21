@@ -20,7 +20,7 @@ function getCameraErrorMessage(err: unknown, isSwitch: boolean): string {
   }
   if (name === 'NotFoundError' || name === 'OverconstrainedError') {
     return isSwitch
-      ? 'Thiết bị không tìm thấy camera khác để chuyển đổi (có thể chỉ có 1 camera).'
+      ? 'Thiết bị có thể chỉ có 1 camera hoặc không tìm thấy camera khác.'
       : 'Không tìm thấy camera trên thiết bị này.';
   }
   if (name === 'NotReadableError') {
@@ -35,6 +35,7 @@ export default function PhonePage() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const connRef = useRef<PhoneConnection | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
   const room = useMemo(() => {
     const params = new URLSearchParams(window.location.search);
@@ -45,11 +46,17 @@ export default function PhonePage() {
   const [cameraActive, setCameraActive] = useState(false);
   const [isSwitching, setIsSwitching] = useState(false);
   const [status, setStatus] = useState<SignalingStatus>('waiting');
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+
+  const showToast = (msg: string) => {
+    setToastMsg(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 4500);
+  };
 
   useEffect(() => {
     if (!room) {
-      setErrorMsg('Thiếu mã phòng (?room=...). Hãy quét lại mã QR trên màn hình máy tính.');
+      showToast('Thiếu mã phòng (?room=...). Hãy quét lại mã QR trên màn hình máy tính.');
       return;
     }
 
@@ -63,6 +70,7 @@ export default function PhonePage() {
     });
 
     return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
       connRef.current?.close();
       connRef.current = null;
       streamRef.current?.getTracks().forEach((t) => t.stop());
@@ -88,10 +96,10 @@ export default function PhonePage() {
   };
 
   const startCameraWithMode = async (mode: 'user' | 'environment', isSwitch = false) => {
-    setErrorMsg(null);
+    setToastMsg(null);
 
     if (!navigator.mediaDevices?.getUserMedia) {
-      setErrorMsg(
+      showToast(
         'Trình duyệt chặn camera do chưa có HTTPS. Hãy mở bằng HTTPS để sử dụng camera điện thoại.',
       );
       return;
@@ -101,7 +109,7 @@ export default function PhonePage() {
     setIsSwitching(true);
 
     try {
-      // Stop old track BEFORE requesting new stream (required on iOS Safari & many Android phones)
+      // Stop old track BEFORE requesting new stream (required on iOS Safari & Android)
       stopCurrentStream();
 
       const nextStream = await navigator.mediaDevices.getUserMedia(getCameraConstraints(mode));
@@ -121,7 +129,7 @@ export default function PhonePage() {
 
       setCameraActive(true);
     } catch (err) {
-      setErrorMsg(getCameraErrorMessage(err, isSwitch));
+      showToast(getCameraErrorMessage(err, isSwitch));
 
       // Attempt to restore previous camera if switching failed
       if (isSwitch) {
@@ -167,7 +175,7 @@ export default function PhonePage() {
   const isConnected = status === 'connected';
 
   return (
-    <div className="relative flex h-screen w-screen flex-col items-center justify-between bg-neutral-950 p-6 text-white">
+    <div className="relative flex h-[100dvh] w-screen flex-col items-center justify-between overflow-hidden bg-neutral-950 px-5 pt-5 pb-8 text-white">
       {/* Live preview: only mirror horizontally on front ('user') camera */}
       <video
         ref={videoRef}
@@ -179,25 +187,55 @@ export default function PhonePage() {
       />
       <div className="absolute inset-0 bg-black/35" />
 
-      {/* Top status line */}
-      <div className="relative z-10 flex items-center gap-2 rounded-full border border-white/15 bg-black/60 px-4 py-2 text-sm font-medium backdrop-blur-md">
-        <span
-          className={`h-2.5 w-2.5 rounded-full ${
-            isConnected ? 'bg-emerald-400 shadow-[0_0_10px_#34d399]' : 'bg-amber-400'
-          }`}
-        />
-        <span>{isConnected ? 'Đã kết nối' : 'Đang chờ'}</span>
-        {room && <span className="ml-1 font-mono text-xs text-neutral-400">#{room}</span>}
+      {/* Top bar: status badge + always-visible quick Switch Camera button */}
+      <div className="relative z-10 flex w-full items-center justify-between gap-2">
+        <div className="flex items-center gap-2 rounded-full border border-white/15 bg-black/65 px-4 py-2 text-sm font-medium backdrop-blur-md">
+          <span
+            className={`h-2.5 w-2.5 rounded-full ${
+              isConnected ? 'bg-emerald-400 shadow-[0_0_10px_#34d399]' : 'bg-amber-400'
+            }`}
+          />
+          <span>{isConnected ? 'Đã kết nối' : 'Đang chờ'}</span>
+          {room && <span className="ml-1 font-mono text-xs text-neutral-400">#{room}</span>}
+        </div>
+
+        <button
+          type="button"
+          onClick={handleSwitchCamera}
+          disabled={isSwitching}
+          aria-label="Switch Camera (Front/Back)"
+          className="flex items-center gap-1.5 rounded-full border border-white/25 bg-black/70 px-3.5 py-2 text-xs font-semibold text-white shadow-lg backdrop-blur-md transition active:scale-95 disabled:opacity-60 cursor-pointer"
+        >
+          {isSwitching ? (
+            <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-white/30 border-t-white" />
+          ) : (
+            <svg
+              className="h-4 w-4"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+              <path d="M3 3v5h5" />
+              <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+              <path d="M16 16h5v5" />
+            </svg>
+          )}
+          <span>{facingMode === 'user' ? 'Cam trước' : 'Cam sau'}</span>
+        </button>
       </div>
 
-      {/* Error message if any */}
-      {errorMsg && (
-        <div className="relative z-10 max-w-sm rounded-xl border border-rose-500/40 bg-rose-950/90 px-4 py-3 text-center text-sm text-rose-100 backdrop-blur-md">
-          {errorMsg}
+      {/* Toast error notification */}
+      {toastMsg && (
+        <div className="relative z-20 max-w-sm rounded-xl border border-rose-500/45 bg-rose-950/90 px-4 py-2.5 text-center text-xs font-medium text-rose-100 shadow-xl backdrop-blur-md">
+          {toastMsg}
         </div>
       )}
 
-      {/* Bottom controls */}
+      {/* Bottom controls — always rendered inside 100dvh safe area */}
       <div className="relative z-10 flex w-full max-w-sm flex-col gap-3">
         <button
           type="button"
@@ -216,7 +254,7 @@ export default function PhonePage() {
           type="button"
           onClick={handleSwitchCamera}
           disabled={isSwitching}
-          className="flex w-full items-center justify-center gap-2 rounded-2xl border border-white/20 bg-black/65 py-3 text-sm font-medium text-white backdrop-blur-md transition active:scale-[0.99] disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
+          className="flex w-full items-center justify-center gap-2 rounded-2xl border border-white/25 bg-black/70 py-3 text-sm font-semibold text-white backdrop-blur-md transition active:scale-[0.99] disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
         >
           {isSwitching ? (
             <>
@@ -224,7 +262,9 @@ export default function PhonePage() {
               <span>Đang đổi camera...</span>
             </>
           ) : (
-            <span>Đổi cam trước/sau ({facingMode === 'user' ? 'Cam trước' : 'Cam sau'})</span>
+            <span>
+              Switch Camera · Đổi cam ({facingMode === 'user' ? 'Trước → Sau' : 'Sau → Trước'})
+            </span>
           )}
         </button>
       </div>
