@@ -48,16 +48,13 @@ export interface GestureEffectConfig {
   color: string;
   intensity: number; // 0.4 - 2.0
   cooldownMs: number; // 0 - 2000
-  // Custom particle preset options
   particleShape?: ParticleShape;
   particleSpeed?: number; // 0.5 - 2.5
   particleSize?: number; // 0.5 - 2.5
-  // Custom uploaded visual media (stored in IndexedDB)
   mediaAssetId?: string;
   mediaName?: string;
   mediaMime?: string;
   mediaScale?: number; // 0.4 - 2.2
-  // Custom uploaded audio (stored in IndexedDB)
   audioAssetId?: string;
   audioName?: string;
   audioMime?: string;
@@ -90,18 +87,18 @@ export const DEFAULT_BUILTIN_SETTINGS: Record<string, GestureEffectConfig> = {
   },
   pointing_up: {
     enabled: true,
-    effect: 'neon_trail',
-    color: '#a855f7',
-    intensity: 1,
+    effect: 'hp_blue',
+    color: '#0ea5e9',
+    intensity: 1.05,
     cooldownMs: 0,
-    audioVolume: 0.8,
+    audioVolume: 0.85,
     audioMode: 'once',
   },
   middle_up: {
     enabled: true,
     effect: 'hp_red',
     color: '#ef4444',
-    intensity: 1,
+    intensity: 1.05,
     cooldownMs: 0,
     audioVolume: 0.85,
     audioMode: 'once',
@@ -222,6 +219,7 @@ export function saveSettings(settings: GestureSettings): void {
 }
 
 interface Particle {
+  active: boolean;
   x: number;
   y: number;
   vx: number;
@@ -234,6 +232,10 @@ interface Particle {
   gravity: number;
   shape: ParticleShape;
   rotation: number;
+  // Optional gravity-well target for inward-spiraling Blue (Thương) dust
+  pullX: number;
+  pullY: number;
+  swirl: boolean;
 }
 
 interface TrailPoint {
@@ -252,6 +254,7 @@ interface Shockwave {
   hue: number;
   alpha: number;
   speed: number;
+  lineWidth: number;
 }
 
 interface AuroraOrb {
@@ -274,24 +277,32 @@ interface MediaBurst {
 }
 
 interface EnergyOrb {
-  kind: 'blue' | 'red' | 'purple' | 'projectile';
+  kind: 'blue' | 'red' | 'purple';
+  x: number;
+  y: number;
+  radius: number;
+  targetRadius: number;
+  life: number;
+  maxLife: number;
+  // Used when swirling Blue/Red inward into Hollow Purple midpoint
+  mergingTo?: { x: number; y: number };
+}
+
+interface PurpleLaunchState {
   x: number;
   y: number;
   vx: number;
   vy: number;
-  radius: number;
-  targetRadius: number;
-  hue: number;
-  life: number;
-  maxLife: number;
+  progress: number; // 0 -> 1 (exponential Z-axis scale toward camera)
+  detonated: boolean;
+  impactFramesLeft: number; // 4 -> 3: black/white burst, 2 -> 1: white/black negative
 }
 
-const MAX_PARTICLES = 240;
-const MAX_TRAIL = 56;
-const MAX_SHOCKWAVES = 18;
-const MAX_AURORA = 14;
+const MAX_PARTICLES = 220;
+const MAX_TRAIL = 52;
+const MAX_SHOCKWAVES = 20;
+const MAX_AURORA = 12;
 const MAX_MEDIA_BURSTS = 8;
-const MAX_ENERGY_ORBS = 10;
 
 function hexToHue(hex: string): number {
   const clean = hex.replace('#', '');
@@ -326,27 +337,153 @@ function drawStar(ctx: CanvasRenderingContext2D, x: number, y: number, r: number
   ctx.fill();
 }
 
+function drawLightningArc(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  startAngle: number,
+  innerR: number,
+  outerR: number,
+  segments: number,
+  jitter: number,
+  strokeStyle: string,
+  lineWidth: number,
+): void {
+  ctx.beginPath();
+  ctx.strokeStyle = strokeStyle;
+  ctx.lineWidth = lineWidth;
+  for (let i = 0; i <= segments; i++) {
+    const t = i / segments;
+    const rad = innerR + (outerR - innerR) * t;
+    const ang = startAngle + (Math.random() - 0.5) * jitter;
+    const px = cx + Math.cos(ang) * rad;
+    const py = cy + Math.sin(ang) * rad;
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.stroke();
+}
+
+function createGlowSprite(size: number, stops: Array<[number, string]>): HTMLCanvasElement {
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const gctx = c.getContext('2d');
+  if (gctx) {
+    const half = size / 2;
+    const grad = gctx.createRadialGradient(half, half, 0, half, half, half);
+    for (const [offset, color] of stops) {
+      grad.addColorStop(offset, color);
+    }
+    gctx.fillStyle = grad;
+    gctx.fillRect(0, 0, size, size);
+  }
+  return c;
+}
+
 export class EffectsEngine {
-  private particles: Particle[] = [];
+  private particlePool: Particle[] = [];
+  private poolCursor = 0;
   private trail: TrailPoint[] = [];
   private shockwaves: Shockwave[] = [];
   private auroras: AuroraOrb[] = [];
   private mediaBursts: MediaBurst[] = [];
   private energyOrbs: EnergyOrb[] = [];
+  private purpleLaunch: PurpleLaunchState | null = null;
+  private clashFlashAlpha = 0;
+  private hitstopUntil = 0;
   private shakeIntensity = 0;
   private lastTriggerMap = new Map<string, number>();
+
+  // Cached pre-rendered glow textures (eliminates per-frame createRadialGradient & shadowBlur)
+  private blueSprite: HTMLCanvasElement | null = null;
+  private redSprite: HTMLCanvasElement | null = null;
+  private purpleSprite: HTMLCanvasElement | null = null;
+  private hueDotSprites = new Map<number, HTMLCanvasElement>();
 
   // Cached decoded media elements loaded lazily from IndexedDB
   private mediaElements = new Map<string, HTMLImageElement | HTMLVideoElement>();
   private mediaLoading = new Set<string>();
 
+  constructor() {
+    for (let i = 0; i < MAX_PARTICLES; i++) {
+      this.particlePool.push({
+        active: false,
+        x: 0,
+        y: 0,
+        vx: 0,
+        vy: 0,
+        size: 3,
+        alpha: 0,
+        hue: 200,
+        life: 0,
+        maxLife: 50,
+        gravity: 0,
+        shape: 'circle',
+        rotation: 0,
+        pullX: 0,
+        pullY: 0,
+        swirl: false,
+      });
+    }
+  }
+
+  private ensureSprites(): void {
+    if (this.blueSprite) return;
+
+    this.blueSprite = createGlowSprite(256, [
+      [0, 'rgba(255, 255, 255, 1)'],
+      [0.18, 'rgba(186, 230, 253, 0.96)'],
+      [0.36, 'rgba(14, 165, 233, 0.85)'],
+      [0.64, 'rgba(2, 132, 199, 0.36)'],
+      [1, 'rgba(2, 132, 199, 0)'],
+    ]);
+
+    this.redSprite = createGlowSprite(256, [
+      [0, 'rgba(255, 255, 255, 1)'],
+      [0.16, 'rgba(254, 202, 202, 0.96)'],
+      [0.34, 'rgba(239, 68, 68, 0.9)'],
+      [0.6, 'rgba(153, 27, 27, 0.45)'],
+      [1, 'rgba(127, 29, 29, 0)'],
+    ]);
+
+    this.purpleSprite = createGlowSprite(256, [
+      [0, 'rgba(255, 255, 255, 0.98)'],
+      [0.16, 'rgba(243, 232, 255, 0.92)'],
+      [0.36, 'rgba(168, 85, 247, 0.9)'],
+      [0.62, 'rgba(192, 38, 211, 0.48)'],
+      [0.82, 'rgba(88, 28, 135, 0.22)'],
+      [1, 'rgba(88, 28, 135, 0)'],
+    ]);
+  }
+
+  private getHueDotSprite(hue: number): HTMLCanvasElement {
+    const bucket = (Math.round(hue / 30) * 30 + 360) % 360;
+    let sprite = this.hueDotSprites.get(bucket);
+    if (!sprite) {
+      sprite = createGlowSprite(48, [
+        [0, `hsla(${bucket}, 100%, 88%, 1)`],
+        [0.3, `hsla(${bucket}, 100%, 66%, 0.72)`],
+        [0.7, `hsla(${bucket}, 95%, 56%, 0.18)`],
+        [1, `hsla(${bucket}, 95%, 52%, 0)`],
+      ]);
+      this.hueDotSprites.set(bucket, sprite);
+    }
+    return sprite;
+  }
+
   clear(): void {
-    this.particles = [];
+    for (let i = 0; i < this.particlePool.length; i++) {
+      this.particlePool[i].active = false;
+    }
     this.trail = [];
     this.shockwaves = [];
     this.auroras = [];
     this.mediaBursts = [];
     this.energyOrbs = [];
+    this.purpleLaunch = null;
+    this.clashFlashAlpha = 0;
+    this.hitstopUntil = 0;
     this.shakeIntensity = 0;
     this.lastTriggerMap.clear();
   }
@@ -358,52 +495,172 @@ export class EffectsEngine {
     }
     const x = (Math.random() - 0.5) * 2 * this.shakeIntensity;
     const y = (Math.random() - 0.5) * 2 * this.shakeIntensity;
-    this.shakeIntensity *= 0.9;
+    this.shakeIntensity *= 0.89;
     return { x, y };
+  }
+
+  private spawnParticle(
+    x: number,
+    y: number,
+    vx: number,
+    vy: number,
+    hue: number,
+    size = 3,
+    gravity = 0,
+    maxLife = 50,
+    shape: ParticleShape = 'circle',
+    swirl = false,
+    pullX = 0,
+    pullY = 0,
+  ): void {
+    // Recycle next slot in fixed pool (zero GC allocations)
+    let p: Particle | null = null;
+    for (let i = 0; i < MAX_PARTICLES; i++) {
+      const idx = (this.poolCursor + i) % MAX_PARTICLES;
+      if (!this.particlePool[idx].active) {
+        p = this.particlePool[idx];
+        this.poolCursor = (idx + 1) % MAX_PARTICLES;
+        break;
+      }
+    }
+    if (!p) {
+      p = this.particlePool[this.poolCursor];
+      this.poolCursor = (this.poolCursor + 1) % MAX_PARTICLES;
+    }
+
+    p.active = true;
+    p.x = x;
+    p.y = y;
+    p.vx = vx;
+    p.vy = vy;
+    p.size = size;
+    p.alpha = 1;
+    p.hue = hue;
+    p.life = maxLife;
+    p.maxLife = maxLife;
+    p.gravity = gravity;
+    p.shape = shape;
+    p.rotation = Math.random() * Math.PI * 2;
+    p.swirl = swirl;
+    p.pullX = pullX;
+    p.pullY = pullY;
+  }
+
+  private spawnRadialBurst(
+    x: number,
+    y: number,
+    count: number,
+    speedMin: number,
+    speedMax: number,
+    hue: number,
+    sizeBase = 2.6,
+    gravity = 0,
+    maxLifeBase = 44,
+    shape: ParticleShape = 'circle',
+  ): void {
+    for (let i = 0; i < count; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const speed = speedMin + Math.random() * (speedMax - speedMin);
+      this.spawnParticle(
+        x,
+        y,
+        Math.cos(angle) * speed,
+        Math.sin(angle) * speed,
+        (hue + (Math.random() - 0.5) * 32 + 360) % 360,
+        sizeBase + Math.random() * 2.8,
+        gravity,
+        maxLifeBase + Math.random() * 28,
+        shape,
+      );
+    }
+  }
+
+  private spawnInwardSwirlDust(cx: number, cy: number, radius: number, hue: number, count: number): void {
+    for (let i = 0; i < count; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const dist = radius * (1.25 + Math.random() * 1.4);
+      const sx = cx + Math.cos(angle) * dist;
+      const sy = cy + Math.sin(angle) * dist;
+      // Tangential kick so particles spiral inward like a gravity well
+      const tangentX = -Math.sin(angle) * 2.6;
+      const tangentY = Math.cos(angle) * 2.6;
+      this.spawnParticle(
+        sx,
+        sy,
+        tangentX,
+        tangentY,
+        (hue + Math.random() * 20) % 360,
+        2.2 + Math.random() * 1.8,
+        0,
+        34 + Math.random() * 18,
+        'circle',
+        true,
+        cx,
+        cy,
+      );
+    }
   }
 
   private spawnEnergyOrb(
     kind: EnergyOrb['kind'],
     x: number,
     y: number,
-    hue: number,
     targetRadius: number,
     maxLife: number,
-    vx = 0,
-    vy = 0,
   ): void {
-    if (kind === 'blue' || kind === 'red' || kind === 'purple') {
-      // Refresh existing charging orb of same kind so it stays locked smoothly
-      const existing = this.energyOrbs.find((o) => o.kind === kind);
-      if (existing) {
-        existing.x += (x - existing.x) * 0.45;
-        existing.y += (y - existing.y) * 0.45;
-        existing.life = maxLife;
-        existing.maxLife = maxLife;
-        existing.targetRadius = targetRadius;
-        return;
-      }
-    }
-    if (this.energyOrbs.length >= MAX_ENERGY_ORBS) {
-      this.energyOrbs.shift();
+    const existing = this.energyOrbs.find((o) => o.kind === kind && !o.mergingTo);
+    if (existing) {
+      existing.x += (x - existing.x) * 0.55;
+      existing.y += (y - existing.y) * 0.55;
+      existing.targetRadius = targetRadius;
+      existing.life = maxLife;
+      existing.maxLife = maxLife;
+      return;
     }
     this.energyOrbs.push({
       kind,
       x,
       y,
-      vx,
-      vy,
-      radius: targetRadius * 0.35,
+      radius: targetRadius * 0.3,
       targetRadius,
-      hue,
       life: maxLife,
       maxLife,
     });
   }
 
-  /**
-   * Trigger a combo step VFX directly (used by ComboEngine and Test button).
-   */
+  private triggerPurpleLaunch(px: number, py: number, vx: number, vy: number, power: number): void {
+    this.energyOrbs = [];
+    this.purpleLaunch = {
+      x: px,
+      y: py,
+      vx: vx * 0.55,
+      vy: vy * 0.55,
+      progress: 0,
+      detonated: false,
+      impactFramesLeft: 4, // 2 black/white burst + 2 white/black negative frames
+    };
+    this.shakeIntensity = Math.max(this.shakeIntensity, 14 * power);
+  }
+
+  private triggerConvergence(px: number, py: number, now: number, power: number): void {
+    let hadSeparate = false;
+    for (const orb of this.energyOrbs) {
+      if ((orb.kind === 'blue' || orb.kind === 'red') && !orb.mergingTo) {
+        orb.mergingTo = { x: px, y: py };
+        orb.life = 14;
+        orb.maxLife = 14;
+        hadSeparate = true;
+      }
+    }
+    if (hadSeparate) {
+      this.clashFlashAlpha = 0.85;
+      this.hitstopUntil = now + 50; // ~50ms hitstop micro-freeze on Blue+Red clash
+      this.shakeIntensity = Math.max(this.shakeIntensity, 9 * power);
+    }
+    this.spawnEnergyOrb('purple', px, py, 56 * power, 85);
+    this.shakeIntensity = Math.max(this.shakeIntensity, 3.2 * power);
+  }
+
   triggerComboStep(
     effect: EffectType,
     color: string,
@@ -416,32 +673,22 @@ export class EffectsEngine {
     now: number,
   ): void {
     if (effect === 'none') return;
-    const tempCanvas = document.createElement('canvas');
-    tempCanvas.width = 1;
-    tempCanvas.height = 1;
-    const dummyCtx = tempCanvas.getContext('2d');
-    if (!dummyCtx) return;
-
+    if (effect === 'hp_detonate') {
+      this.triggerPurpleLaunch(px, py, vx, vy, 1.4);
+      return;
+    }
+    if (effect === 'hp_purple') {
+      this.triggerConvergence(px, py, now, 1.2);
+      return;
+    }
     const cfg: GestureEffectConfig = {
       enabled: true,
       effect,
       color,
-      intensity: effect === 'hp_detonate' ? 1.5 : 1.15,
+      intensity: 1.15,
       cooldownMs: 0,
     };
-
-    if (effect === 'hp_detonate') {
-      // Remove charging orbs and launch a massive Hollow Purple projectile
-      this.energyOrbs = this.energyOrbs.filter((o) => o.kind === 'projectile');
-      const speed = Math.hypot(vx, vy);
-      const launchVx = speed > 0.01 ? (vx / speed) * 20 : 0;
-      const launchVy = speed > 0.01 ? (vy / speed) * 20 : -14;
-      this.spawnEnergyOrb('projectile', px, py, 275, 68, 22, launchVx, launchVy);
-      this.shakeIntensity = Math.max(this.shakeIntensity, 16);
-      return;
-    }
-
-    this.triggerEffectAt(dummyCtx, width, height, `combo_${effect}`, cfg, px, py, now, true);
+    this.triggerEffectAt(width, height, `combo_${effect}`, cfg, px, py, now, true);
   }
 
   private async ensureMediaElement(assetId: string): Promise<void> {
@@ -468,56 +715,6 @@ export class EffectsEngine {
     }
   }
 
-  private spawnParticle(
-    x: number,
-    y: number,
-    speedMin: number,
-    speedMax: number,
-    hue: number,
-    sizeBase = 2.4,
-    gravity = 0,
-    maxLifeBase = 48,
-    shape: ParticleShape = 'circle',
-  ): void {
-    if (this.particles.length >= MAX_PARTICLES) {
-      this.particles.shift();
-    }
-    const angle = Math.random() * Math.PI * 2;
-    const speed = speedMin + Math.random() * (speedMax - speedMin);
-    const maxLife = maxLifeBase + Math.random() * 42;
-    this.particles.push({
-      x,
-      y,
-      vx: Math.cos(angle) * speed,
-      vy: Math.sin(angle) * speed,
-      size: sizeBase + Math.random() * 3.4,
-      alpha: 1,
-      hue,
-      life: maxLife,
-      maxLife,
-      gravity,
-      shape,
-      rotation: Math.random() * Math.PI * 2,
-    });
-  }
-
-  private seedAmbient(width: number, height: number, hue: number, count: number): void {
-    if (this.particles.length < 70) {
-      for (let i = 0; i < count; i++) {
-        this.spawnParticle(
-          Math.random() * width,
-          Math.random() * height,
-          0.3,
-          1.2,
-          (hue + Math.random() * 75) % 360,
-          2.2,
-          0,
-          55,
-        );
-      }
-    }
-  }
-
   private canTrigger(gestureId: string, cooldownMs: number, now: number): boolean {
     if (cooldownMs <= 0) return true;
     const last = this.lastTriggerMap.get(gestureId) ?? 0;
@@ -529,7 +726,6 @@ export class EffectsEngine {
   }
 
   private triggerEffectAt(
-    ctx: CanvasRenderingContext2D,
     width: number,
     height: number,
     gestureId: string,
@@ -544,45 +740,31 @@ export class EffectsEngine {
 
     if (cfg.effect === 'particles') {
       if (force || this.canTrigger(gestureId, cfg.cooldownMs, now)) {
-        const count = Math.max(1, Math.round((force ? 22 : 5) * power));
-        for (let i = 0; i < count; i++) {
-          this.spawnParticle(px, py, 1.8 * power, 5.4 * power, (baseHue + Math.random() * 45) % 360);
-        }
+        this.spawnRadialBurst(px, py, force ? 20 : 4, 1.8 * power, 5.2 * power, baseHue, 2.5);
       }
-      const glow = ctx.createRadialGradient(px, py, 6, px, py, 105 * power);
-      glow.addColorStop(0, `hsla(${baseHue}, 95%, 65%, 0.30)`);
-      glow.addColorStop(1, `hsla(${baseHue}, 95%, 65%, 0)`);
-      ctx.fillStyle = glow;
-      ctx.beginPath();
-      ctx.arc(px, py, 105 * power, 0, Math.PI * 2);
-      ctx.fill();
     } else if (cfg.effect === 'custom_particle') {
       if (force || this.canTrigger(gestureId, cfg.cooldownMs, now)) {
         const speedMul = cfg.particleSpeed ?? 1;
         const sizeMul = cfg.particleSize ?? 1;
         const shape = cfg.particleShape ?? 'star';
-        const count = Math.max(1, Math.round((force ? 24 : 5) * power));
-        for (let i = 0; i < count; i++) {
-          this.spawnParticle(
-            px,
-            py,
-            1.6 * power * speedMul,
-            5.2 * power * speedMul,
-            (baseHue + Math.random() * 40) % 360,
-            2.8 * sizeMul,
-            shape === 'star' ? 0.03 : 0,
-            50,
-            shape,
-          );
-        }
+        this.spawnRadialBurst(
+          px,
+          py,
+          force ? 22 : 4,
+          1.6 * power * speedMul,
+          5.0 * power * speedMul,
+          baseHue,
+          2.8 * sizeMul,
+          shape === 'star' ? 0.03 : 0,
+          48,
+          shape,
+        );
       }
     } else if (cfg.effect === 'custom_media') {
       if (cfg.mediaAssetId) {
         void this.ensureMediaElement(cfg.mediaAssetId);
         if (force || this.canTrigger(gestureId, Math.max(250, cfg.cooldownMs), now)) {
-          if (this.mediaBursts.length >= MAX_MEDIA_BURSTS) {
-            this.mediaBursts.shift();
-          }
+          if (this.mediaBursts.length >= MAX_MEDIA_BURSTS) this.mediaBursts.shift();
           this.mediaBursts.push({
             assetId: cfg.mediaAssetId,
             x: px,
@@ -595,8 +777,12 @@ export class EffectsEngine {
         }
       }
     } else if (cfg.effect === 'vortex') {
-      this.seedAmbient(width, height, baseHue, force ? 24 : 5);
-      for (const p of this.particles) {
+      if (force) {
+        this.spawnRadialBurst(width / 2, height / 2, 22, 0.5, 1.5, baseHue, 2.4, 0, 60);
+      }
+      for (let i = 0; i < MAX_PARTICLES; i++) {
+        const p = this.particlePool[i];
+        if (!p.active) continue;
         const dx = px - p.x;
         const dy = py - p.y;
         const d = Math.hypot(dx, dy) + 1;
@@ -607,17 +793,8 @@ export class EffectsEngine {
         p.vy *= 0.94;
         if (p.life < 20) p.life = 20;
       }
-      const glow = ctx.createRadialGradient(px, py, 4, px, py, 95 * power);
-      glow.addColorStop(0, `hsla(${baseHue}, 95%, 62%, 0.50)`);
-      glow.addColorStop(0.5, `hsla(${(baseHue + 320) % 360}, 90%, 55%, 0.22)`);
-      glow.addColorStop(1, `hsla(${baseHue}, 90%, 55%, 0)`);
-      ctx.fillStyle = glow;
-      ctx.beginPath();
-      ctx.arc(px, py, 95 * power, 0, Math.PI * 2);
-      ctx.fill();
     } else if (cfg.effect === 'neon_trail') {
       if (force) {
-        // Draw a quick synthetic swirl when clicking Test
         for (let i = 0; i < 18; i++) {
           const angle = (i / 18) * Math.PI * 2;
           this.trail.push({
@@ -649,29 +826,25 @@ export class EffectsEngine {
           maxRadius: Math.min(width, height) * 0.44 * Math.min(1.4, power),
           hue: (baseHue + ((now * 0.12) % 90)) % 360,
           alpha: 1,
-          speed: 6.8 * (0.75 + 0.35 * power),
+          speed: 7 * (0.75 + 0.35 * power),
+          lineWidth: 6,
         });
-        const sparks = Math.round(5 * power);
-        for (let i = 0; i < sparks; i++) {
-          this.spawnParticle(px, py, 2, 5 * power, (baseHue + i * 32) % 360);
-        }
+        this.spawnRadialBurst(px, py, Math.round(5 * power), 2, 5 * power, baseHue, 2.4);
       }
     } else if (cfg.effect === 'fireworks') {
       if (force || this.canTrigger(gestureId, cfg.cooldownMs, now)) {
-        const burstCount = Math.min(36, Math.round(22 * power));
         const burstHue = (baseHue + Math.random() * 50) % 360;
-        for (let i = 0; i < burstCount; i++) {
-          this.spawnParticle(
-            px,
-            py,
-            2.6 * power,
-            7.8 * power,
-            (burstHue + (i % 3) * 28) % 360,
-            2.8,
-            0.09,
-            42,
-          );
-        }
+        this.spawnRadialBurst(
+          px,
+          py,
+          Math.min(30, Math.round(20 * power)),
+          2.6 * power,
+          7.6 * power,
+          burstHue,
+          2.8,
+          0.09,
+          42,
+        );
         if (this.shockwaves.length >= MAX_SHOCKWAVES) this.shockwaves.shift();
         this.shockwaves.push({
           x: px,
@@ -681,6 +854,7 @@ export class EffectsEngine {
           hue: burstHue,
           alpha: 0.9,
           speed: 5.5,
+          lineWidth: 4,
         });
       }
     } else if (cfg.effect === 'aurora') {
@@ -694,39 +868,37 @@ export class EffectsEngine {
           hue: (baseHue + Math.sin(now * 0.004) * 45 + 360) % 360,
           life: 1,
         });
-        this.spawnParticle(px, py, 0.6, 2.2 * power, (baseHue + 30) % 360, 2.6, -0.02, 55);
+        this.spawnRadialBurst(px, py, 2, 0.5, 2 * power, (baseHue + 30) % 360, 2.4, -0.02, 55);
       }
     } else if (cfg.effect === 'hp_blue') {
-      this.spawnEnergyOrb('blue', px, py, 200, 38 * power, 90);
-      if (Math.random() < 0.6) {
-        this.spawnParticle(px, py, 0.8, 2.6 * power, 196 + Math.random() * 18, 2.2, 0, 32);
-      }
+      this.spawnEnergyOrb('blue', px, py, 34 * power, 80);
+      this.spawnInwardSwirlDust(px, py, 34 * power, 198, force ? 8 : 2);
     } else if (cfg.effect === 'hp_red') {
-      this.spawnEnergyOrb('red', px, py, 4, 38 * power, 90);
-      if (Math.random() < 0.6) {
-        this.spawnParticle(px, py, 0.8, 2.6 * power, (352 + Math.random() * 18) % 360, 2.2, 0, 32);
+      this.spawnEnergyOrb('red', px, py, 34 * power, 80);
+      // Outward repulsive sparks pushing away from Red orb
+      this.spawnRadialBurst(px, py, force ? 14 : 3, 4.2 * power, 9.2 * power, 4, 2.4, 0, 24);
+      if (force || Math.random() < 0.14) {
+        if (this.shockwaves.length >= MAX_SHOCKWAVES) this.shockwaves.shift();
+        this.shockwaves.push({
+          x: px,
+          y: py,
+          radius: 18 * power,
+          maxRadius: 105 * power,
+          hue: 2,
+          alpha: 0.9,
+          speed: 7.8,
+          lineWidth: 3.5,
+        });
       }
     } else if (cfg.effect === 'hp_purple') {
-      // Remove separate blue/red charging orbs as they merge into Hollow Purple
-      this.energyOrbs = this.energyOrbs.filter((o) => o.kind !== 'blue' && o.kind !== 'red');
-      this.spawnEnergyOrb('purple', px, py, 276, 62 * power, 95);
-      this.shakeIntensity = Math.max(this.shakeIntensity, 3.8 * power);
-      if (Math.random() < 0.85) {
-        const hue = Math.random() < 0.5 ? 276 : Math.random() < 0.5 ? 200 : 355;
-        this.spawnParticle(px, py, 1.4, 4.2 * power, hue, 2.6, 0, 36);
-      }
+      this.triggerConvergence(px, py, now, power);
     } else if (cfg.effect === 'hp_detonate') {
-      if (force || this.canTrigger(gestureId, Math.max(400, cfg.cooldownMs), now)) {
-        this.energyOrbs = this.energyOrbs.filter((o) => o.kind === 'projectile');
-        this.spawnEnergyOrb('projectile', px, py, 276, 72 * power, 18, 0, -13);
-        this.shakeIntensity = Math.max(this.shakeIntensity, 16 * power);
+      if (force || this.canTrigger(gestureId, Math.max(450, cfg.cooldownMs), now)) {
+        this.triggerPurpleLaunch(px, py, 0, -2, power);
       }
     }
   }
 
-  /**
-   * Immediately trigger a gesture's visual effect at canvas center (used by the Test button).
-   */
   triggerTest(
     gestureId: string,
     cfg: GestureEffectConfig,
@@ -734,14 +906,12 @@ export class EffectsEngine {
     height: number,
     now: number,
   ): void {
-    const tempCanvas = document.createElement('canvas');
-    tempCanvas.width = 1;
-    tempCanvas.height = 1;
-    const dummyCtx = tempCanvas.getContext('2d');
-    if (!dummyCtx) return;
-    this.triggerEffectAt(dummyCtx, width, height, gestureId, cfg, width / 2, height / 2, now, true);
+    this.triggerEffectAt(width, height, gestureId, cfg, width / 2, height / 2, now, true);
   }
 
+  /**
+   * Render all effects in Canvas CSS pixel space (matching DPR transform & videoRect).
+   */
   updateAndRender(
     ctx: CanvasRenderingContext2D,
     width: number,
@@ -749,54 +919,58 @@ export class EffectsEngine {
     hands: HandDetection[],
     now: number,
     settings: GestureSettings,
-    mirrored = true,
   ): void {
-    const toX = (nx: number) => (mirrored ? (1 - nx) * width : nx * width);
-    const toY = (ny: number) => ny * height;
+    this.ensureSprites();
+    const isHitstop = now < this.hitstopUntil;
 
-    for (const hand of hands) {
-      if (hand.gesture === 'none') continue;
-      const cfg = settings[hand.gesture];
-      if (!cfg || !cfg.enabled || cfg.effect === 'none') continue;
+    // 1. Trigger active hand gesture effects anchored strictly to CSS-pixel landmarks
+    if (!isHitstop) {
+      for (const hand of hands) {
+        if (hand.gesture === 'none') continue;
+        const cfg = settings[hand.gesture];
+        if (!cfg || !cfg.enabled || cfg.effect === 'none') continue;
 
-      let px: number;
-      let py: number;
-      if (cfg.effect === 'neon_trail' || cfg.effect === 'hp_blue') {
-        const tip = hand.landmarks[8];
-        px = toX(tip.x);
-        py = toY(tip.y);
-      } else if (cfg.effect === 'hp_red') {
-        const tip = hand.landmarks[12];
-        px = toX(tip.x);
-        py = toY(tip.y);
-      } else if (cfg.effect === 'shockwave' || cfg.effect === 'hp_purple') {
-        const a = hand.landmarks[8];
-        const b = hand.landmarks[12];
-        px = (toX(a.x) + toX(b.x)) / 2;
-        py = (toY(a.y) + toY(b.y)) / 2;
-      } else if (cfg.effect === 'fireworks') {
-        const tip = hand.landmarks[4];
-        px = toX(tip.x);
-        py = toY(tip.y);
-      } else if (cfg.effect === 'aurora') {
-        const a = hand.landmarks[4];
-        const b = hand.landmarks[8];
-        px = (toX(a.x) + toX(b.x)) / 2;
-        py = (toY(a.y) + toY(b.y)) / 2;
-      } else {
-        const palm = getPalmCenter(hand.landmarks);
-        px = toX(palm.x);
-        py = toY(palm.y);
+        let px: number;
+        let py: number;
+        if (cfg.effect === 'neon_trail' || cfg.effect === 'hp_blue') {
+          // Strictly index fingertip (landmark 8)
+          px = hand.landmarks[8].x;
+          py = hand.landmarks[8].y;
+        } else if (cfg.effect === 'hp_red') {
+          // Strictly middle fingertip (landmark 12)
+          px = hand.landmarks[12].x;
+          py = hand.landmarks[12].y;
+        } else if (cfg.effect === 'shockwave' || cfg.effect === 'hp_purple') {
+          // Strictly midpoint of landmarks 8 & 12
+          const a = hand.landmarks[8];
+          const b = hand.landmarks[12];
+          px = (a.x + b.x) * 0.5;
+          py = (a.y + b.y) * 0.5;
+        } else if (cfg.effect === 'fireworks') {
+          px = hand.landmarks[4].x;
+          py = hand.landmarks[4].y;
+        } else if (cfg.effect === 'aurora') {
+          const a = hand.landmarks[4];
+          const b = hand.landmarks[8];
+          px = (a.x + b.x) * 0.5;
+          py = (a.y + b.y) * 0.5;
+        } else {
+          const palm = getPalmCenter(hand.landmarks);
+          px = palm.x;
+          py = palm.y;
+        }
+
+        this.triggerEffectAt(width, height, hand.gesture, cfg, px, py, now, false);
       }
-
-      this.triggerEffectAt(ctx, width, height, hand.gesture, cfg, px, py, now, false);
     }
 
-    // Draw custom uploaded media bursts (normal composite mode so images/GIFs/videos stay crisp)
+    // 2. Render custom uploaded media bursts
     for (let i = this.mediaBursts.length - 1; i >= 0; i--) {
       const b = this.mediaBursts[i];
-      b.y += b.vy;
-      b.life -= 1;
+      if (!isHitstop) {
+        b.y += b.vy;
+        b.life -= 1;
+      }
       if (b.life <= 0) {
         this.mediaBursts.splice(i, 1);
         continue;
@@ -827,135 +1001,215 @@ export class EffectsEngine {
       ctx.restore();
     }
 
-    // Additive pass without expensive shadowBlur inside tight loops
+    // 3. Additive VFX pass (uses pre-rendered sprites — zero shadowBlur!)
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
 
-    // Hollow Purple energy orbs (Blue / Red / Converged Purple / Launched Projectile)
-    for (let i = this.energyOrbs.length - 1; i >= 0; i--) {
-      const o = this.energyOrbs[i];
-      o.x += o.vx;
-      o.y += o.vy;
-      o.radius += (o.targetRadius - o.radius) * 0.14;
-      o.life -= 1;
-
-      if (o.life <= 0) {
-        if (o.kind === 'projectile') {
-          // Massive Hollow Purple detonation!
-          this.shakeIntensity = Math.max(this.shakeIntensity, 24);
-          for (let k = 0; k < 3; k++) {
-            if (this.shockwaves.length >= MAX_SHOCKWAVES) this.shockwaves.shift();
-            this.shockwaves.push({
-              x: o.x,
-              y: o.y,
-              radius: 18 + k * 24,
-              maxRadius: Math.max(width, height) * (0.45 + k * 0.14),
-              hue: k === 0 ? 276 : k === 1 ? 200 : 350,
-              alpha: 1,
-              speed: 11 + k * 2.5,
-            });
-          }
-          for (let k = 0; k < 48; k++) {
-            const hue = k % 3 === 0 ? 276 : k % 3 === 1 ? 200 : 355;
-            this.spawnParticle(o.x, o.y, 4, 14, hue, 3.8, 0.04, 58, k % 4 === 0 ? 'star' : 'circle');
-          }
-        }
-        this.energyOrbs.splice(i, 1);
-        continue;
-      }
-
-      const t = Math.min(1, o.life / Math.min(18, o.maxLife));
-      const pulse = 1 + Math.sin(now * 0.02 + i) * 0.11;
-      const r = o.radius * pulse;
-
-      // Outer energy aura
-      const grad = ctx.createRadialGradient(o.x, o.y, r * 0.12, o.x, o.y, r * 2.1);
-      if (o.kind === 'purple' || o.kind === 'projectile') {
-        grad.addColorStop(0, `rgba(255, 255, 255, ${0.95 * t})`);
-        grad.addColorStop(0.28, `hsla(276, 100%, 68%, ${0.85 * t})`);
-        grad.addColorStop(0.62, `hsla(292, 95%, 52%, ${0.42 * t})`);
-        grad.addColorStop(1, 'hsla(270, 95%, 45%, 0)');
-      } else {
-        grad.addColorStop(0, `rgba(255, 255, 255, ${0.9 * t})`);
-        grad.addColorStop(0.32, `hsla(${o.hue}, 100%, 62%, ${0.78 * t})`);
-        grad.addColorStop(0.7, `hsla(${o.hue}, 95%, 48%, ${0.3 * t})`);
-        grad.addColorStop(1, `hsla(${o.hue}, 95%, 45%, 0)`);
-      }
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.arc(o.x, o.y, r * 2.1, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Concentric distortion rings
-      ctx.strokeStyle = `hsla(${o.hue}, 100%, 82%, ${0.65 * t})`;
-      ctx.lineWidth = o.kind === 'purple' || o.kind === 'projectile' ? 3 : 2;
-      ctx.beginPath();
-      ctx.arc(o.x, o.y, r * (1.05 + Math.sin(now * 0.015) * 0.12), 0, Math.PI * 2);
-      ctx.stroke();
-
-      if (o.kind === 'purple' || o.kind === 'projectile') {
-        ctx.strokeStyle = `hsla(200, 100%, 72%, ${0.5 * t})`;
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.arc(o.x, o.y, r * 1.45, now * 0.008, now * 0.008 + Math.PI * 1.4);
-        ctx.stroke();
-
-        ctx.strokeStyle = `hsla(352, 100%, 68%, ${0.5 * t})`;
-        ctx.beginPath();
-        ctx.arc(o.x, o.y, r * 1.45, -now * 0.008, -now * 0.008 + Math.PI * 1.4);
-        ctx.stroke();
-      }
-    }
-
-    // Aurora burst orbs
+    // Aurora burst orbs (using hue dot sprite scaled up)
     for (let i = this.auroras.length - 1; i >= 0; i--) {
       const a = this.auroras[i];
-      a.radius += (a.maxRadius - a.radius) * 0.06;
-      a.life -= 0.018;
+      if (!isHitstop) {
+        a.radius += (a.maxRadius - a.radius) * 0.06;
+        a.life -= 0.018;
+      }
       if (a.life <= 0) {
         this.auroras.splice(i, 1);
         continue;
       }
-      const grad = ctx.createRadialGradient(a.x, a.y, a.radius * 0.1, a.x, a.y, a.radius);
-      grad.addColorStop(0, `hsla(${a.hue}, 95%, 70%, ${a.life * 0.36})`);
-      grad.addColorStop(0.55, `hsla(${(a.hue + 55) % 360}, 90%, 60%, ${a.life * 0.2})`);
-      grad.addColorStop(1, `hsla(${(a.hue + 95) % 360}, 90%, 55%, 0)`);
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.arc(a.x, a.y, a.radius, 0, Math.PI * 2);
-      ctx.fill();
+      const sp = this.getHueDotSprite(a.hue);
+      ctx.globalAlpha = a.life * 0.52;
+      ctx.drawImage(sp, a.x - a.radius, a.y - a.radius, a.radius * 2, a.radius * 2);
+      ctx.globalAlpha = 1;
     }
 
-    // Particles (supports circle, star, square, ring shapes with layered halo)
-    for (let i = this.particles.length - 1; i >= 0; i--) {
-      const p = this.particles[i];
-      p.vy += p.gravity;
-      p.x += p.vx;
-      p.y += p.vy;
-      p.vx *= 0.985;
-      p.vy *= 0.985;
-      p.life -= 1;
-      p.alpha = Math.max(0, p.life / p.maxLife);
+    // Anime-style Blue (Thương), Red (Hách), and Hollow Purple charging orbs
+    for (let i = this.energyOrbs.length - 1; i >= 0; i--) {
+      const o = this.energyOrbs[i];
+      if (!isHitstop) {
+        if (o.mergingTo) {
+          // Pull Blue & Red along a curved swirl toward their midpoint
+          const dx = o.mergingTo.x - o.x;
+          const dy = o.mergingTo.y - o.y;
+          const swirlX = -dy * 0.14;
+          const swirlY = dx * 0.14;
+          o.x += dx * 0.22 + swirlX;
+          o.y += dy * 0.22 + swirlY;
+          o.radius *= 0.9;
+        } else {
+          o.radius += (o.targetRadius - o.radius) * 0.18;
+        }
+        o.life -= 1;
+      }
+
+      if (o.life <= 0) {
+        this.energyOrbs.splice(i, 1);
+        continue;
+      }
+
+      const fade = Math.min(1, o.life / Math.min(14, o.maxLife));
+      const jitterX = o.kind === 'red' ? (Math.random() - 0.5) * 3.8 : 0;
+      const jitterY = o.kind === 'red' ? (Math.random() - 0.5) * 3.8 : 0;
+      const cx = o.x + jitterX;
+      const cy = o.y + jitterY;
+      const pulse = 1 + Math.sin(now * 0.022 + i) * 0.09;
+      const r = o.radius * pulse;
+
+      // Pre-rendered radial glow sprite
+      const sprite =
+        o.kind === 'blue' ? this.blueSprite : o.kind === 'red' ? this.redSprite : this.purpleSprite;
+      if (sprite) {
+        const size = r * 4.4;
+        ctx.globalAlpha = fade;
+        ctx.drawImage(sprite, cx - size / 2, cy - size / 2, size, size);
+        ctx.globalAlpha = 1;
+      }
+
+      if (o.kind === 'blue') {
+        // Blue (Thương): rotating inward-spiraling vortex arcs + crackling cyan lightning
+        for (let k = 0; k < 3; k++) {
+          const ang = -now * 0.011 + (k * Math.PI * 2) / 3;
+          ctx.strokeStyle = `rgba(125, 211, 252, ${0.8 * fade})`;
+          ctx.lineWidth = 2.4;
+          ctx.beginPath();
+          ctx.arc(cx, cy, r * (1.1 + k * 0.28), ang, ang + Math.PI * 0.82);
+          ctx.stroke();
+        }
+        // Pulsing distortion ring
+        const distortR = r * (1.5 + Math.sin(now * 0.014) * 0.22);
+        ctx.strokeStyle = `rgba(186, 230, 253, ${0.35 * fade})`;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(cx, cy, distortR, 0, Math.PI * 2);
+        ctx.stroke();
+        // Crackling lightning filaments
+        if (Math.random() < 0.7) {
+          drawLightningArc(
+            ctx,
+            cx,
+            cy,
+            Math.random() * Math.PI * 2,
+            r * 0.7,
+            r * 1.9,
+            4,
+            0.55,
+            `rgba(224, 242, 254, ${0.85 * fade})`,
+            1.6,
+          );
+        }
+      } else if (o.kind === 'red') {
+        // Red (Hách): spiky outward flare streaks + sharp jagged crimson arcs
+        ctx.strokeStyle = `rgba(254, 202, 202, ${0.85 * fade})`;
+        ctx.lineWidth = 2;
+        const spikes = 7;
+        for (let k = 0; k < spikes; k++) {
+          const ang = now * 0.008 + (k * Math.PI * 2) / spikes;
+          const len = r * (1.35 + (k % 2 === 0 ? 0.95 : 0.45) + Math.random() * 0.25);
+          ctx.beginPath();
+          ctx.moveTo(cx + Math.cos(ang) * r * 0.55, cy + Math.sin(ang) * r * 0.55);
+          ctx.lineTo(cx + Math.cos(ang) * len, cy + Math.sin(ang) * len);
+          ctx.stroke();
+        }
+        // Sharp crimson lightning arcs flicking outward
+        drawLightningArc(
+          ctx,
+          cx,
+          cy,
+          Math.random() * Math.PI * 2,
+          r * 0.85,
+          r * 2.4,
+          5,
+          0.65,
+          `rgba(248, 113, 113, ${0.9 * fade})`,
+          2,
+        );
+      } else {
+        // Hollow Purple sphere: dark void inner core option + dual-color spiraling rings
+        ctx.save();
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.beginPath();
+        ctx.arc(cx, cy, r * 0.34, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(24, 6, 40, ${0.62 * fade})`;
+        ctx.fill();
+        ctx.restore();
+
+        // Electric violet / cyan / crimson rings
+        ctx.strokeStyle = `rgba(233, 213, 255, ${0.85 * fade})`;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(cx, cy, r * 1.18, now * 0.012, now * 0.012 + Math.PI * 1.5);
+        ctx.stroke();
+
+        ctx.strokeStyle = `rgba(56, 189, 248, ${0.7 * fade})`;
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.arc(cx, cy, r * 1.5, -now * 0.01, -now * 0.01 + Math.PI * 1.25);
+        ctx.stroke();
+
+        ctx.strokeStyle = `rgba(248, 113, 113, ${0.7 * fade})`;
+        ctx.beginPath();
+        ctx.arc(cx, cy, r * 1.5, -now * 0.01 + Math.PI, -now * 0.01 + Math.PI * 2.25);
+        ctx.stroke();
+
+        // Violet lightning filaments
+        drawLightningArc(
+          ctx,
+          cx,
+          cy,
+          Math.random() * Math.PI * 2,
+          r * 0.8,
+          r * 2.35,
+          5,
+          0.7,
+          `rgba(245, 208, 254, ${0.9 * fade})`,
+          2,
+        );
+      }
+    }
+
+    // Recycled Particle Pool (zero GC stutters, sprite-based circles!)
+    for (let i = 0; i < MAX_PARTICLES; i++) {
+      const p = this.particlePool[i];
+      if (!p.active) continue;
+
+      if (!isHitstop) {
+        if (p.swirl) {
+          // Spiral inward into Blue (Thương) gravity well
+          const dx = p.pullX - p.x;
+          const dy = p.pullY - p.y;
+          const d = Math.hypot(dx, dy) + 1;
+          p.vx += (dx / d) * 0.95;
+          p.vy += (dy / d) * 0.95;
+          p.vx *= 0.92;
+          p.vy *= 0.92;
+          if (d < 10) {
+            p.active = false;
+            continue;
+          }
+        } else {
+          p.vy += p.gravity;
+          p.vx *= 0.985;
+          p.vy *= 0.985;
+        }
+        p.x += p.vx;
+        p.y += p.vy;
+        p.life -= 1;
+        p.alpha = Math.max(0, p.life / p.maxLife);
+      }
 
       if (p.life <= 0) {
-        this.particles.splice(i, 1);
+        p.active = false;
         continue;
       }
 
       const r = p.size * (0.45 + 0.55 * p.alpha);
-
       if (p.shape === 'circle') {
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, r * 2.1, 0, Math.PI * 2);
-        ctx.fillStyle = `hsla(${p.hue}, 95%, 62%, ${p.alpha * 0.24})`;
-        ctx.fill();
-
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
-        ctx.fillStyle = `hsla(${p.hue}, 100%, 78%, ${p.alpha * 0.92})`;
-        ctx.fill();
+        const sp = this.getHueDotSprite(p.hue);
+        const s = r * 4.2;
+        ctx.globalAlpha = p.alpha * 0.95;
+        ctx.drawImage(sp, p.x - s / 2, p.y - s / 2, s, s);
+        ctx.globalAlpha = 1;
       } else if (p.shape === 'star') {
-        ctx.fillStyle = `hsla(${p.hue}, 100%, 76%, ${p.alpha * 0.9})`;
+        ctx.fillStyle = `hsla(${p.hue}, 100%, 78%, ${p.alpha * 0.92})`;
         drawStar(ctx, p.x, p.y, r * 1.9);
       } else if (p.shape === 'square') {
         ctx.save();
@@ -975,12 +1229,9 @@ export class EffectsEngine {
 
     // Neon ribbon trail
     for (let i = this.trail.length - 1; i >= 0; i--) {
-      this.trail[i].life -= 0.025;
-      if (this.trail[i].life <= 0) {
-        this.trail.splice(i, 1);
-      }
+      if (!isHitstop) this.trail[i].life -= 0.026;
+      if (this.trail[i].life <= 0) this.trail.splice(i, 1);
     }
-
     if (this.trail.length > 1) {
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
@@ -1009,9 +1260,10 @@ export class EffectsEngine {
     // Shockwave ripples
     for (let i = this.shockwaves.length - 1; i >= 0; i--) {
       const s = this.shockwaves[i];
-      s.radius += s.speed;
-      s.alpha = Math.max(0, 1 - s.radius / s.maxRadius);
-
+      if (!isHitstop) {
+        s.radius += s.speed;
+        s.alpha = Math.max(0, 1 - s.radius / s.maxRadius);
+      }
       if (s.alpha <= 0) {
         this.shockwaves.splice(i, 1);
         continue;
@@ -1019,15 +1271,138 @@ export class EffectsEngine {
 
       ctx.beginPath();
       ctx.arc(s.x, s.y, s.radius, 0, Math.PI * 2);
-      ctx.strokeStyle = `hsla(${s.hue}, 95%, 65%, ${s.alpha})`;
-      ctx.lineWidth = 4 + 5 * s.alpha;
+      ctx.strokeStyle = `hsla(${s.hue}, 95%, 68%, ${s.alpha})`;
+      ctx.lineWidth = s.lineWidth * (0.4 + 0.8 * s.alpha);
       ctx.stroke();
 
       ctx.beginPath();
-      ctx.arc(s.x, s.y, Math.max(1, s.radius - 12), 0, Math.PI * 2);
-      ctx.strokeStyle = `hsla(${(s.hue + 55) % 360}, 95%, 74%, ${s.alpha * 0.6})`;
+      ctx.arc(s.x, s.y, Math.max(1, s.radius - 14), 0, Math.PI * 2);
+      ctx.strokeStyle = `hsla(${(s.hue + 50) % 360}, 95%, 76%, ${s.alpha * 0.55})`;
       ctx.lineWidth = 2;
       ctx.stroke();
+    }
+
+    // 4. Hollow Purple Launch Toward Camera (Z-axis illusion) + Anime Impact Frames!
+    if (this.purpleLaunch) {
+      const launch = this.purpleLaunch;
+      if (!launch.detonated) {
+        launch.progress += 0.048;
+        launch.x += launch.vx;
+        launch.y += launch.vy;
+
+        // Exponential scale toward the viewer: 1 -> 8.5+
+        const scale = Math.pow(1 + launch.progress * 2.1, 2.5);
+        const r = Math.min(Math.max(width, height) * 0.75, 42 * scale);
+
+        // Radial anime speed lines rushing outward from sphere center
+        ctx.strokeStyle = `rgba(243, 232, 255, ${0.35 + launch.progress * 0.55})`;
+        ctx.lineWidth = 2;
+        const lines = 22;
+        for (let k = 0; k < lines; k++) {
+          const ang = (k / lines) * Math.PI * 2 + now * 0.002;
+          const rIn = r * 0.85;
+          const rOut = Math.max(width, height);
+          ctx.beginPath();
+          ctx.moveTo(launch.x + Math.cos(ang) * rIn, launch.y + Math.sin(ang) * rIn);
+          ctx.lineTo(launch.x + Math.cos(ang) * rOut, launch.y + Math.sin(ang) * rOut);
+          ctx.stroke();
+        }
+
+        // Subtle chromatic aberration ghost rings (cyan / magenta offset)
+        const ab = 6 + launch.progress * 18;
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.arc(launch.x - ab, launch.y, r * 0.92, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.strokeStyle = 'rgba(232, 121, 249, 0.55)';
+        ctx.beginPath();
+        ctx.arc(launch.x + ab, launch.y, r * 0.92, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Main exponentially-growing Hollow Purple sphere
+        if (this.purpleSprite) {
+          const size = r * 3.4;
+          ctx.drawImage(this.purpleSprite, launch.x - size / 2, launch.y - size / 2, size, size);
+        }
+
+        // Trailing lightning arcs
+        for (let k = 0; k < 3; k++) {
+          drawLightningArc(
+            ctx,
+            launch.x,
+            launch.y,
+            Math.random() * Math.PI * 2,
+            r * 0.5,
+            r * 1.65,
+            5,
+            0.7,
+            'rgba(255, 255, 255, 0.9)',
+            2.5,
+          );
+        }
+
+        this.shakeIntensity = Math.max(this.shakeIntensity, 8 + launch.progress * 20);
+
+        if (launch.progress >= 1) {
+          launch.detonated = true;
+          // Trigger aftermath shockwave + massive debris burst right after impact frames
+          for (let k = 0; k < 4; k++) {
+            if (this.shockwaves.length >= MAX_SHOCKWAVES) this.shockwaves.shift();
+            this.shockwaves.push({
+              x: launch.x,
+              y: launch.y,
+              radius: 28 + k * 34,
+              maxRadius: Math.max(width, height) * (0.58 + k * 0.14),
+              hue: k === 0 ? 276 : k === 1 ? 295 : k === 2 ? 200 : 348,
+              alpha: 1,
+              speed: 12 + k * 3,
+              lineWidth: 10 - k * 1.5,
+            });
+          }
+          this.spawnRadialBurst(launch.x, launch.y, 44, 5, 18, 276, 4.0, 0.05, 58, 'star');
+          this.spawnRadialBurst(launch.x, launch.y, 26, 4, 15, 200, 3.2, 0.04, 52, 'circle');
+          this.shakeIntensity = 28;
+        }
+      } else if (launch.impactFramesLeft > 0) {
+        // High-contrast anime Impact Frames (2 black/white burst + 2 white/black negative)
+        const isBlackBg = launch.impactFramesLeft > 2;
+        ctx.save();
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.fillStyle = isBlackBg ? '#000000' : '#ffffff';
+        ctx.fillRect(-40, -40, width + 80, height + 80);
+
+        ctx.fillStyle = isBlackBg ? '#ffffff' : '#000000';
+        ctx.strokeStyle = isBlackBg ? '#ffffff' : '#000000';
+        const cx = width * 0.5;
+        const cy = height * 0.5;
+        const spikes = 26;
+        const maxR = Math.hypot(width, height) * 0.72;
+        for (let k = 0; k < spikes; k++) {
+          const ang = (k / spikes) * Math.PI * 2 + (isBlackBg ? 0 : 0.11);
+          const halfSpread = 0.025 + (k % 3 === 0 ? 0.03 : 0.01);
+          const innerR = k % 2 === 0 ? 36 : 95;
+          ctx.beginPath();
+          ctx.moveTo(cx + Math.cos(ang) * innerR, cy + Math.sin(ang) * innerR);
+          ctx.lineTo(cx + Math.cos(ang - halfSpread) * maxR, cy + Math.sin(ang - halfSpread) * maxR);
+          ctx.lineTo(cx + Math.cos(ang + halfSpread) * maxR, cy + Math.sin(ang + halfSpread) * maxR);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.restore();
+
+        launch.impactFramesLeft -= 1;
+        if (launch.impactFramesLeft <= 0) {
+          this.purpleLaunch = null;
+        }
+      }
+    }
+
+    // Brief white-violet clash flash on Blue + Red convergence
+    if (this.clashFlashAlpha > 0.02) {
+      ctx.fillStyle = `rgba(243, 232, 255, ${this.clashFlashAlpha})`;
+      ctx.fillRect(-40, -40, width + 80, height + 80);
+      this.clashFlashAlpha *= 0.78;
     }
 
     ctx.restore();

@@ -32,10 +32,10 @@ export const BUILTIN_GESTURES: BuiltinGesture[] = [
 export const BUILTIN_GESTURE_LABELS: Record<BuiltinGesture, string> = {
   open_palm: '✋ Xòe tay (Open Palm)',
   fist: '✊ Nắm tay (Fist)',
-  pointing_up: '☝️ Ngón trỏ (Pointing Up / Blue)',
-  middle_up: '🖕 Ngón giữa (Middle Up / Red)',
-  converge_fingers: '🤞 Chụm trỏ+giữa (Converge / Purple)',
-  snap_flick: '🫰 Búng/Gập (Snap & Flick)',
+  pointing_up: '☝️ Ngón trỏ (Blue / Thương)',
+  middle_up: '🖕 Ngón giữa (Red / Hách)',
+  converge_fingers: '🤞 Chụm trỏ+giữa (Purple)',
+  snap_flick: '🫰 Búng/Gập (Snap & Detonate)',
   victory: '✌️ Chữ V (Victory)',
   thumbs_up: '👍 Ngón cái (Thumbs Up)',
   pinch: '🤏 Chụm ngón (Pinch)',
@@ -49,7 +49,75 @@ export interface CustomGestureDef {
   samplesCount: number;
 }
 
+export interface VideoRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface CanvasPoint {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export type FitMode = 'contain' | 'cover';
+
 export const CUSTOM_GESTURES_STORAGE_KEY = 'gesture-canvas-custom-gestures-v1';
+
+/**
+ * Compute exact object-contain or object-cover rect in Canvas CSS pixels.
+ * Shared single source of truth for video rendering and landmark mapping.
+ */
+export function getVideoRect(
+  vw: number,
+  vh: number,
+  cw: number,
+  ch: number,
+  fitMode: FitMode,
+): VideoRect {
+  const videoRatio = vw / vh;
+  const canvasRatio = cw / ch;
+  const useWidthFit = fitMode === 'contain' ? videoRatio > canvasRatio : videoRatio < canvasRatio;
+  if (useWidthFit) {
+    const width = cw;
+    const height = cw / videoRatio;
+    return { x: 0, y: (ch - height) / 2, width, height };
+  }
+  const height = ch;
+  const width = ch * videoRatio;
+  return { x: (cw - width) / 2, y: 0, width, height };
+}
+
+/**
+ * Single coordinate-mapping function converting normalized MediaPipe landmark (0..1)
+ * to Canvas CSS pixels, matching exact letterbox/pillarbox videoRect and mirror flag.
+ */
+export function mapLandmarkToCanvas(
+  lm: NormalizedLandmark,
+  videoRect: VideoRect,
+  mirrored: boolean,
+): CanvasPoint {
+  const nx = mirrored ? 1 - lm.x : lm.x;
+  return {
+    x: videoRect.x + nx * videoRect.width,
+    y: videoRect.y + lm.y * videoRect.height,
+    z: lm.z,
+  };
+}
+
+export function mapLandmarksToCanvas(
+  landmarks: NormalizedLandmark[],
+  videoRect: VideoRect,
+  mirrored: boolean,
+): CanvasPoint[] {
+  const out = new Array<CanvasPoint>(landmarks.length);
+  for (let i = 0; i < landmarks.length; i++) {
+    out[i] = mapLandmarkToCanvas(landmarks[i], videoRect, mirrored);
+  }
+  return out;
+}
 
 export function loadCustomGestures(): CustomGestureDef[] {
   try {
@@ -88,7 +156,8 @@ export function getGestureLabel(gestureId: GestureId, customGestures: CustomGest
 }
 
 export interface HandDetection {
-  landmarks: NormalizedLandmark[];
+  /** Mapped directly in Canvas CSS pixels (single source of truth). */
+  landmarks: CanvasPoint[];
   gesture: GestureId;
   confidence?: number;
 }
@@ -117,18 +186,18 @@ export async function loadHandLandmarker(): Promise<HandLandmarker> {
           baseOptions: { modelAssetPath: MODEL_URL, delegate: 'GPU' },
           runningMode: 'VIDEO',
           numHands: 2,
-          minHandDetectionConfidence: 0.5,
-          minHandPresenceConfidence: 0.5,
-          minTrackingConfidence: 0.5,
+          minHandDetectionConfidence: 0.45,
+          minHandPresenceConfidence: 0.45,
+          minTrackingConfidence: 0.45,
         });
       } catch {
         return await HandLandmarker.createFromOptions(vision, {
           baseOptions: { modelAssetPath: MODEL_URL, delegate: 'CPU' },
           runningMode: 'VIDEO',
           numHands: 2,
-          minHandDetectionConfidence: 0.5,
-          minHandPresenceConfidence: 0.5,
-          minTrackingConfidence: 0.5,
+          minHandDetectionConfidence: 0.45,
+          minHandPresenceConfidence: 0.45,
+          minTrackingConfidence: 0.45,
         });
       }
     })();
@@ -136,17 +205,103 @@ export async function loadHandLandmarker(): Promise<HandLandmarker> {
   return landmarkerPromise;
 }
 
-function dist(a: NormalizedLandmark, b: NormalizedLandmark): number {
+interface Vec3 {
+  x: number;
+  y: number;
+  z: number;
+}
+
+function dist2D(a: { x: number; y: number }, b: { x: number; y: number }): number {
   return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function sub(a: Vec3, b: Vec3): Vec3 {
+  return { x: a.x - b.x, y: a.y - b.y, z: (a.z ?? 0) - (b.z ?? 0) };
+}
+
+function dot(a: Vec3, b: Vec3): number {
+  return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+function mag(v: Vec3): number {
+  return Math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+}
+
+function cosAngle(a: Vec3, b: Vec3): number {
+  const denom = mag(a) * mag(b);
+  return denom > 1e-6 ? dot(a, b) / denom : 0;
+}
+
+type FingerState = 'extended' | 'relaxed' | 'curled';
+
+/**
+ * Scale- and rotation-invariant finger curl detector using dot-product bone angles
+ * (wrist->MCP->PIP->TIP) combined with wrist-relative distance ratios.
+ */
+function getFingerState(
+  landmarks: NormalizedLandmark[],
+  mcpIdx: number,
+  pipIdx: number,
+  dipIdx: number,
+  tipIdx: number,
+  palmSize: number,
+): FingerState {
+  const wrist = landmarks[0];
+  const mcp = landmarks[mcpIdx];
+  const pip = landmarks[pipIdx];
+  const dip = landmarks[dipIdx];
+  const tip = landmarks[tipIdx];
+
+  const v1 = sub(pip, mcp);
+  const v2 = sub(dip, pip);
+  const v3 = sub(tip, dip);
+
+  // Dot-product alignment along the finger chain (1 = straight, < 0 = sharply curled)
+  const align1 = cosAngle(v1, v2);
+  const align2 = cosAngle(v2, v3);
+  const straightness = (align1 + align2) * 0.5;
+
+  const tipToWrist = mag(sub(tip, wrist));
+  const pipToWrist = mag(sub(pip, wrist));
+  const wristRatio = tipToWrist / Math.max(1e-5, pipToWrist);
+  const tipToMcpRatio = mag(sub(tip, mcp)) / palmSize;
+
+  if (straightness > 0.42 && wristRatio > 1.1 && tipToMcpRatio > 0.72) {
+    return 'extended';
+  }
+  if (straightness < 0.08 || wristRatio < 0.98 || tipToMcpRatio < 0.52) {
+    return 'curled';
+  }
+  return 'relaxed';
+}
+
+function getThumbState(landmarks: NormalizedLandmark[], palmSize: number): FingerState {
+  const cmc = landmarks[1];
+  const mcp = landmarks[2];
+  const ip = landmarks[3];
+  const tip = landmarks[4];
+  const pinkyMcp = landmarks[17];
+
+  const straightness = cosAngle(sub(ip, mcp), sub(tip, ip));
+  const baseAlign = cosAngle(sub(mcp, cmc), sub(tip, mcp));
+  const tipSpread = dist2D(tip, pinkyMcp) / palmSize;
+  const ipSpread = dist2D(ip, pinkyMcp) / palmSize;
+
+  if (tipSpread > ipSpread * 1.12 && straightness > 0.3 && baseAlign > 0.25) {
+    return 'extended';
+  }
+  if (tipSpread < ipSpread * 1.02 || straightness < 0.0) {
+    return 'curled';
+  }
+  return 'relaxed';
 }
 
 /**
  * Extract a translation- and scale-invariant feature vector from 21 hand landmarks.
- * Positions are relative to wrist (0) and divided by palm size (wrist -> middle MCP).
  */
 export function extractLandmarkFeature(landmarks: NormalizedLandmark[]): number[] {
   const wrist = landmarks[0];
-  const palmSize = Math.max(0.05, dist(wrist, landmarks[9]));
+  const palmSize = Math.max(0.05, dist2D(wrist, landmarks[9]));
   const vec: number[] = [];
 
   for (let i = 0; i < landmarks.length; i++) {
@@ -154,10 +309,9 @@ export function extractLandmarkFeature(landmarks: NormalizedLandmark[]): number[
     vec.push((landmarks[i].y - wrist.y) / palmSize);
   }
 
-  // Append normalized fingertip-to-wrist distances for extra pose discriminability
   const tips = [4, 8, 12, 16, 20];
   for (const tipIdx of tips) {
-    vec.push(dist(landmarks[tipIdx], wrist) / palmSize);
+    vec.push(dist2D(landmarks[tipIdx], wrist) / palmSize);
   }
 
   return vec;
@@ -180,25 +334,26 @@ export function averageFeatureVectors(samples: number[][]): number[] {
 
 export function cosineSimilarity(a: number[], b: number[]): number {
   if (a.length !== b.length || a.length === 0) return 0;
-  let dot = 0;
+  let dotP = 0;
   let normA = 0;
   let normB = 0;
   for (let i = 0; i < a.length; i++) {
-    dot += a[i] * b[i];
+    dotP += a[i] * b[i];
     normA += a[i] * a[i];
     normB += b[i] * b[i];
   }
   const denom = Math.sqrt(normA) * Math.sqrt(normB);
-  return denom > 0 ? dot / denom : 0;
+  return denom > 0 ? dotP / denom : 0;
 }
 
 /**
- * Match saved custom gestures first (using normalized landmark similarity),
- * then fall back to the 6 built-in rule-based gestures.
+ * Match saved custom gestures first, then classify built-in poses using
+ * rotation- and scale-invariant dot-product curl detection with hysteresis support.
  */
 export function classifyGesture(
   landmarks: NormalizedLandmark[],
   customGestures: CustomGestureDef[] = [],
+  prevGesture: GestureId = 'none',
 ): { gesture: GestureId; confidence: number } {
   if (customGestures.length > 0) {
     const feature = extractLandmarkFeature(landmarks);
@@ -207,7 +362,8 @@ export function classifyGesture(
 
     for (const custom of customGestures) {
       const score = cosineSimilarity(feature, custom.featureVector);
-      if (score >= custom.threshold && score > bestScore) {
+      const exitBonus = prevGesture === custom.id ? 0.04 : 0;
+      if (score + exitBonus >= custom.threshold && score > bestScore) {
         bestScore = score;
         bestId = custom.id;
       }
@@ -219,73 +375,101 @@ export function classifyGesture(
   }
 
   const wrist = landmarks[0];
-  const indexMcp = landmarks[5];
-  const pinkyMcp = landmarks[17];
-  const handScale = Math.max(0.08, dist(wrist, landmarks[9]));
+  const palmSize = Math.max(0.06, dist2D(wrist, landmarks[9]));
 
-  const isFingerExtended = (tipIdx: number, pipIdx: number) =>
-    dist(landmarks[tipIdx], wrist) > dist(landmarks[pipIdx], wrist) * 1.12;
+  const thumb = getThumbState(landmarks, palmSize);
+  const index = getFingerState(landmarks, 5, 6, 7, 8, palmSize);
+  const middle = getFingerState(landmarks, 9, 10, 11, 12, palmSize);
+  const ring = getFingerState(landmarks, 13, 14, 15, 16, palmSize);
+  const pinky = getFingerState(landmarks, 17, 18, 19, 20, palmSize);
 
-  const thumbExtended = dist(landmarks[4], pinkyMcp) > dist(landmarks[3], pinkyMcp) * 1.14;
-  const indexExtended = isFingerExtended(8, 6);
-  const middleExtended = isFingerExtended(12, 10);
-  const ringExtended = isFingerExtended(16, 14);
-  const pinkyExtended = isFingerExtended(20, 18);
+  const indexMiddleDist = dist2D(landmarks[8], landmarks[12]);
+  const pinchDist = dist2D(landmarks[4], landmarks[8]);
 
-  const pinchDistance = dist(landmarks[4], landmarks[8]);
-  const indexMiddleDist = dist(landmarks[8], landmarks[12]);
+  // Hysteresis exit threshold for converge_fingers so it doesn't flicker between Purple & Victory
+  const convergeThreshold =
+    prevGesture === 'converge_fingers' ? palmSize * 0.44 : palmSize * 0.35;
 
-  // Converge (Purple): index & middle raised and pinched/close together
+  // Step 3 — Converge (Purple): index + middle both raised/non-curled and close together
   if (
-    indexExtended &&
-    middleExtended &&
-    !ringExtended &&
-    !pinkyExtended &&
-    indexMiddleDist < handScale * 0.46
+    index !== 'curled' &&
+    middle !== 'curled' &&
+    ring !== 'extended' &&
+    pinky !== 'extended' &&
+    (index === 'extended' || middle === 'extended') &&
+    indexMiddleDist < convergeThreshold
   ) {
-    return { gesture: 'converge_fingers', confidence: 0.92 };
+    return { gesture: 'converge_fingers', confidence: 0.94 };
   }
 
-  // Victory (V): index & middle raised and clearly spread apart
-  if (indexExtended && middleExtended && !ringExtended && !pinkyExtended) {
-    return { gesture: 'victory', confidence: 0.9 };
+  // Victory (V): index + middle extended and spread apart
+  if (
+    index === 'extended' &&
+    middle === 'extended' &&
+    ring !== 'extended' &&
+    pinky !== 'extended'
+  ) {
+    return { gesture: 'victory', confidence: 0.91 };
   }
 
-  // Middle Up (Red): only middle finger raised
-  if (!indexExtended && middleExtended && !ringExtended && !pinkyExtended) {
-    return { gesture: 'middle_up', confidence: 0.92 };
+  // Step 2 — Middle Up (Red): middle extended, index/ring/pinky curled or relaxed
+  if (
+    middle === 'extended' &&
+    index !== 'extended' &&
+    ring !== 'extended' &&
+    pinky !== 'extended'
+  ) {
+    return { gesture: 'middle_up', confidence: 0.93 };
   }
 
-  // Pinch: thumb tip (4) very close to index tip (8)
-  if (pinchDistance < handScale * 0.34 && (middleExtended || ringExtended || !indexExtended)) {
+  // Step 1 — Pointing Up (Blue): forgiving — index extended, thumb optional, others curled/relaxed
+  if (
+    index === 'extended' &&
+    middle !== 'extended' &&
+    ring !== 'extended' &&
+    pinky !== 'extended'
+  ) {
+    return { gesture: 'pointing_up', confidence: 0.93 };
+  }
+
+  // Pinch: thumb tip (4) & index tip (8) close together
+  const pinchThreshold = prevGesture === 'pinch' ? palmSize * 0.42 : palmSize * 0.34;
+  if (pinchDist < pinchThreshold && (middle === 'extended' || ring === 'extended')) {
     return { gesture: 'pinch', confidence: 0.9 };
   }
 
-  const nonThumbExtended =
-    Number(indexExtended) + Number(middleExtended) + Number(ringExtended) + Number(pinkyExtended);
+  const extendedCount =
+    Number(index === 'extended') +
+    Number(middle === 'extended') +
+    Number(ring === 'extended') +
+    Number(pinky === 'extended');
 
-  const thumbUpward =
-    thumbExtended &&
-    landmarks[4].y < landmarks[2].y - handScale * 0.08 &&
-    dist(landmarks[4], indexMcp) > handScale * 0.45;
-  if (thumbUpward && nonThumbExtended === 0) {
+  const curledCount =
+    Number(index === 'curled') +
+    Number(middle === 'curled') +
+    Number(ring === 'curled') +
+    Number(pinky === 'curled');
+
+  // Thumbs Up: thumb extended away from index MCP while other 4 fingers are curled/relaxed
+  const thumbAway = dist2D(landmarks[4], landmarks[5]) > palmSize * 0.55;
+  if (thumb === 'extended' && extendedCount === 0 && curledCount >= 2 && thumbAway) {
     return { gesture: 'thumbs_up', confidence: 0.9 };
   }
 
-  if (indexExtended && !middleExtended && !ringExtended && !pinkyExtended) {
-    return { gesture: 'pointing_up', confidence: 0.9 };
+  // Open Palm
+  if (extendedCount >= 4 || (extendedCount === 3 && ring !== 'curled' && pinky !== 'curled')) {
+    return { gesture: 'open_palm', confidence: 0.92 };
   }
-  if (nonThumbExtended >= 4) {
-    return { gesture: 'open_palm', confidence: 0.9 };
-  }
-  if (nonThumbExtended === 0) {
-    return { gesture: 'fist', confidence: 0.9 };
+
+  // Fist (also serves as forgiving snap/curl)
+  if (extendedCount === 0 && curledCount >= 3) {
+    return { gesture: 'fist', confidence: 0.92 };
   }
 
   return { gesture: 'none', confidence: 0 };
 }
 
-export function getPalmCenter(landmarks: NormalizedLandmark[]): { x: number; y: number } {
+export function getPalmCenter(landmarks: { x: number; y: number }[]): { x: number; y: number } {
   const ids = [0, 5, 9, 13, 17];
   let x = 0;
   let y = 0;
@@ -296,10 +480,13 @@ export function getPalmCenter(landmarks: NormalizedLandmark[]): { x: number; y: 
   return { x: x / ids.length, y: y / ids.length };
 }
 
+/**
+ * Fast linear interpolation on CSS-pixel landmarks between throttled (~18 FPS) detections.
+ */
 export function lerpHands(
   current: HandDetection[],
   target: HandDetection[],
-  alpha = 0.34,
+  alpha = 0.42,
 ): HandDetection[] {
   if (target.length === 0) return [];
   return target.map((tHand, idx) => {
@@ -320,32 +507,25 @@ export function lerpHands(
           x: pLm.x + (tLm.x - pLm.x) * alpha,
           y: pLm.y + (tLm.y - pLm.y) * alpha,
           z: pLm.z + (tLm.z - pLm.z) * alpha,
-          visibility: tLm.visibility,
         };
       }),
     };
   });
 }
 
-export function drawHandSkeleton(
-  ctx: CanvasRenderingContext2D,
-  landmarks: NormalizedLandmark[],
-  width: number,
-  height: number,
-  mirrored = true,
-): void {
-  const toX = (nx: number) => (mirrored ? (1 - nx) * width : nx * width);
-  const toY = (ny: number) => ny * height;
-
+/**
+ * Draw hand skeleton from already-mapped CSS pixel coordinates.
+ */
+export function drawHandSkeleton(ctx: CanvasRenderingContext2D, landmarks: CanvasPoint[]): void {
   ctx.save();
   ctx.lineWidth = 2;
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.52)';
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.5)';
   ctx.beginPath();
   for (const [start, end] of HAND_CONNECTIONS) {
     const a = landmarks[start];
     const b = landmarks[end];
-    ctx.moveTo(toX(a.x), toY(a.y));
-    ctx.lineTo(toX(b.x), toY(b.y));
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
   }
   ctx.stroke();
 
@@ -353,7 +533,7 @@ export function drawHandSkeleton(
     const pt = landmarks[i];
     const isTip = i === 4 || i === 8 || i === 12 || i === 16 || i === 20;
     ctx.beginPath();
-    ctx.arc(toX(pt.x), toY(pt.y), isTip ? 5 : 3, 0, Math.PI * 2);
+    ctx.arc(pt.x, pt.y, isTip ? 4.5 : 2.8, 0, Math.PI * 2);
     ctx.fillStyle = isTip ? '#38bdf8' : '#ffffff';
     ctx.fill();
   }

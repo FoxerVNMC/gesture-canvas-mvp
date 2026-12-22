@@ -7,11 +7,14 @@ import {
   drawHandSkeleton,
   getGestureLabel,
   getPalmCenter,
+  getVideoRect,
   lerpHands,
   loadCustomGestures,
   loadHandLandmarker,
+  mapLandmarksToCanvas,
   saveCustomGestures,
   type CustomGestureDef,
+  type FitMode,
   type GestureId,
   type HandDetection,
 } from './handTracker';
@@ -43,41 +46,9 @@ import {
 import SettingsDrawer from './SettingsDrawer';
 
 type SourceMode = 'none' | 'webcam' | 'phone';
-type FitMode = 'contain' | 'cover';
 
-// Throttle MediaPipe detection to ~22 FPS so the 60fps Canvas loop stays smooth
-const DETECT_INTERVAL_MS = 45;
-
-function getVideoRect(vw: number, vh: number, cw: number, ch: number, fitMode: FitMode) {
-  const videoRatio = vw / vh;
-  const canvasRatio = cw / ch;
-  const useWidthFit = fitMode === 'contain' ? videoRatio > canvasRatio : videoRatio < canvasRatio;
-  if (useWidthFit) {
-    const dw = cw;
-    const dh = cw / videoRatio;
-    return { dx: 0, dy: (ch - dh) / 2, dw, dh };
-  }
-  const dh = ch;
-  const dw = ch * videoRatio;
-  return { dx: (cw - dw) / 2, dy: 0, dw, dh };
-}
-
-function mapLandmarksToCanvas(
-  landmarks: NormalizedLandmark[],
-  dx: number,
-  dy: number,
-  dw: number,
-  dh: number,
-  cw: number,
-  ch: number,
-  mirrored: boolean,
-): NormalizedLandmark[] {
-  return landmarks.map((lm) => {
-    const px = mirrored ? dx + (1 - lm.x) * dw : dx + lm.x * dw;
-    const py = dy + lm.y * dh;
-    return { x: px / cw, y: py / ch, z: lm.z, visibility: lm.visibility };
-  });
-}
+// Throttle MediaPipe detection to ~18 FPS (55ms) so 60fps Canvas loop stays silky smooth
+const DETECT_INTERVAL_MS = 55;
 
 export default function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -209,9 +180,8 @@ export default function App() {
   const handleTestGesture = (gestureId: string) => {
     const cfg = settingsRef.current[gestureId];
     if (!cfg) return;
-    const canvas = canvasRef.current;
-    const width = canvas?.width || window.innerWidth;
-    const height = canvas?.height || window.innerHeight;
+    const width = window.innerWidth;
+    const height = window.innerHeight;
     effectsRef.current.triggerTest(gestureId, cfg, width, height, performance.now());
     if (cfg.audioAssetId) {
       void audioRef.current.testPlay(cfg.audioAssetId, cfg.audioVolume ?? 0.8);
@@ -221,9 +191,8 @@ export default function App() {
   const handleTestCombo = (combo: ComboDef) => {
     testComboTimersRef.current.forEach((id) => window.clearTimeout(id));
     testComboTimersRef.current = [];
-    const canvas = canvasRef.current;
-    const width = canvas?.width || window.innerWidth;
-    const height = canvas?.height || window.innerHeight;
+    const width = window.innerWidth;
+    const height = window.innerHeight;
 
     combo.steps.forEach((step, idx) => {
       const timer = window.setTimeout(() => {
@@ -410,7 +379,7 @@ export default function App() {
     }
   };
 
-  // Decoupled 60fps Canvas render loop + throttled (~22fps) MediaPipe detection with lerp smoothing
+  // Decoupled 60fps Canvas render loop + throttled (~18fps) MediaPipe detection with lerp smoothing
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -418,6 +387,8 @@ export default function App() {
     if (!ctx) return;
 
     let rafId = 0;
+    let cssW = window.innerWidth;
+    let cssH = window.innerHeight;
     let targetHands: HandDetection[] = [];
     let smoothedHands: HandDetection[] = [];
     let lastDetectTime = 0;
@@ -425,15 +396,21 @@ export default function App() {
     let lastHudKey = '';
 
     const resize = () => {
-      canvas.width = window.innerWidth;
-      canvas.height = window.innerHeight;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      cssW = window.innerWidth;
+      cssH = window.innerHeight;
+      canvas.width = Math.floor(cssW * dpr);
+      canvas.height = Math.floor(cssH * dpr);
+      canvas.style.width = `${cssW}px`;
+      canvas.style.height = `${cssH}px`;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     };
     resize();
     window.addEventListener('resize', resize);
 
     const loop = (now: number) => {
-      const width = canvas.width;
-      const height = canvas.height;
+      const width = cssW;
+      const height = cssH;
 
       ctx.fillStyle = '#09090b';
       ctx.fillRect(0, 0, width, height);
@@ -445,7 +422,8 @@ export default function App() {
 
       const video = videoRef.current;
       const mode = sourceModeRef.current;
-      const mirrored = mode === 'webcam' || (mode === 'phone' && phoneFacingModeRef.current === 'user');
+      const mirrored =
+        mode === 'webcam' || (mode === 'phone' && phoneFacingModeRef.current === 'user');
       const hasVideo =
         mode !== 'none' &&
         video &&
@@ -454,7 +432,7 @@ export default function App() {
         video.videoHeight > 0;
 
       if (hasVideo && video) {
-        const { dx, dy, dw, dh } = getVideoRect(
+        const videoRect = getVideoRect(
           video.videoWidth,
           video.videoHeight,
           width,
@@ -467,9 +445,15 @@ export default function App() {
         if (mirrored) {
           ctx.translate(width, 0);
           ctx.scale(-1, 1);
-          ctx.drawImage(video, width - (dx + dw), dy, dw, dh);
+          ctx.drawImage(
+            video,
+            width - (videoRect.x + videoRect.width),
+            videoRect.y,
+            videoRect.width,
+            videoRect.height,
+          );
         } else {
-          ctx.drawImage(video, dx, dy, dw, dh);
+          ctx.drawImage(video, videoRect.x, videoRect.y, videoRect.width, videoRect.height);
         }
         ctx.restore();
 
@@ -488,9 +472,10 @@ export default function App() {
           const rawHands = result.landmarks ?? [];
           latestRawLandmarksRef.current = rawHands[0] ?? null;
 
-          targetHands = rawHands.map((raw) => {
-            const mapped = mapLandmarksToCanvas(raw, dx, dy, dw, dh, width, height, mirrored);
-            const classified = classifyGesture(raw, customGesturesRef.current);
+          targetHands = rawHands.map((raw, idx) => {
+            const mapped = mapLandmarksToCanvas(raw, videoRect, mirrored);
+            const prevG = targetHands[idx]?.gesture ?? 'none';
+            const classified = classifyGesture(raw, customGesturesRef.current, prevG);
             return {
               landmarks: mapped,
               gesture: classified.gesture,
@@ -510,22 +495,38 @@ export default function App() {
             setGesture(primaryGesture);
           }
 
-          // Update Gesture Sequence / Combo Engine (does not block standalone gestures)
-          const palm = primaryHand ? getPalmCenter(primaryHand.landmarks) : { x: 0.5, y: 0.5 };
+          // Update Gesture Sequence / Combo Engine using exact CSS-pixel coordinates
+          const palm = primaryHand ? getPalmCenter(primaryHand.landmarks) : { x: width / 2, y: height / 2 };
           const { triggered, hud } = comboEngineRef.current.update(
             combosRef.current,
             primaryGesture,
-            palm.x * width,
-            palm.y * height,
+            palm.x,
+            palm.y,
             now,
           );
 
           for (const ev of triggered) {
+            // Anchor combo step VFX strictly to the corresponding fingertip / midpoint
+            let ax = palm.x;
+            let ay = palm.y;
+            if (primaryHand) {
+              if (ev.step.effect === 'hp_blue') {
+                ax = primaryHand.landmarks[8].x;
+                ay = primaryHand.landmarks[8].y;
+              } else if (ev.step.effect === 'hp_red') {
+                ax = primaryHand.landmarks[12].x;
+                ay = primaryHand.landmarks[12].y;
+              } else if (ev.step.effect === 'hp_purple' || ev.step.effect === 'hp_detonate') {
+                ax = (primaryHand.landmarks[8].x + primaryHand.landmarks[12].x) * 0.5;
+                ay = (primaryHand.landmarks[8].y + primaryHand.landmarks[12].y) * 0.5;
+              }
+            }
+
             effectsRef.current.triggerComboStep(
               ev.step.effect,
               ev.step.color,
-              palm.x * width,
-              palm.y * height,
+              ax,
+              ay,
               ev.vx,
               ev.vy,
               width,
@@ -544,7 +545,8 @@ export default function App() {
           }
         }
 
-        smoothedHands = lerpHands(smoothedHands, targetHands, 0.34);
+        // Fast lerp keeps 60fps skeleton & orb tracking silky smooth between 18fps detections
+        smoothedHands = lerpHands(smoothedHands, targetHands, 0.42);
       } else if (targetHands.length > 0 || smoothedHands.length > 0) {
         latestRawLandmarksRef.current = null;
         targetHands = [];
@@ -563,12 +565,11 @@ export default function App() {
         smoothedHands,
         now,
         settingsRef.current,
-        false,
       );
 
       if (showSkeletonRef.current) {
         for (const hand of smoothedHands) {
-          drawHandSkeleton(ctx, hand.landmarks, width, height, false);
+          drawHandSkeleton(ctx, hand.landmarks);
         }
       }
 

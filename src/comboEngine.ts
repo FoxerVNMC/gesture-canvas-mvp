@@ -24,7 +24,7 @@ export interface ComboDef {
 export interface ComboProgressState {
   comboId: string;
   comboName: string;
-  currentStepIndex: number; // 0-based index of next step to complete, or steps.length when completed
+  currentStepIndex: number; // 0-based next step, or steps.length when completed
   totalSteps: number;
   stepLabels: string[];
   expiresAt: number;
@@ -52,8 +52,8 @@ export function createHollowPurplePreset(): ComboDef {
         id: 'hp_step_1',
         gesture: 'pointing_up',
         phaseLabel: 'Blue (Thương)',
-        holdMs: 0,
-        timeoutMs: 6000,
+        holdMs: 120,
+        timeoutMs: 7000,
         effect: 'hp_blue',
         color: '#0ea5e9',
         audioVolume: 0.85,
@@ -62,8 +62,8 @@ export function createHollowPurplePreset(): ComboDef {
         id: 'hp_step_2',
         gesture: 'middle_up',
         phaseLabel: 'Red (Hách)',
-        holdMs: 0,
-        timeoutMs: 6000,
+        holdMs: 120,
+        timeoutMs: 7000,
         effect: 'hp_red',
         color: '#ef4444',
         audioVolume: 0.85,
@@ -73,7 +73,7 @@ export function createHollowPurplePreset(): ComboDef {
         gesture: 'converge_fingers',
         phaseLabel: 'Purple (Converge)',
         holdMs: 120,
-        timeoutMs: 6000,
+        timeoutMs: 7000,
         effect: 'hp_purple',
         color: '#a855f7',
         audioVolume: 0.9,
@@ -82,8 +82,8 @@ export function createHollowPurplePreset(): ComboDef {
         id: 'hp_step_4',
         gesture: 'snap_flick',
         phaseLabel: 'Snap & Detonate',
-        holdMs: 0,
-        timeoutMs: 5000,
+        holdMs: 90,
+        timeoutMs: 6000,
         effect: 'hp_detonate',
         color: '#c084fc',
         audioVolume: 1,
@@ -123,13 +123,18 @@ export function saveCombos(combos: ComboDef[]): void {
 interface InternalTracker {
   stepIndex: number;
   holdStartedAt: number | null;
+  matchFrames: number;
+  missFrames: number;
   expiresAt: number;
   completedUntil: number;
 }
 
+const MIN_MATCH_FRAMES = 2;
+const GRACE_MISS_FRAMES = 2; // Tolerate brief 1-2 frame flicker without dropping hold progress
+
 function stepMatchesGesture(stepGesture: GestureId, currentGesture: GestureId): boolean {
   if (stepGesture === currentGesture) return true;
-  // Make Step 4 (snap_flick) forgiving: curling into fist/pinch or folding middle finger triggers it
+  // Step 4 (snap_flick): curling middle finger / fist / open release triggers detonation cleanly
   if (stepGesture === 'snap_flick') {
     return (
       currentGesture === 'fist' ||
@@ -138,10 +143,6 @@ function stepMatchesGesture(stepGesture: GestureId, currentGesture: GestureId): 
       currentGesture === 'open_palm'
     );
   }
-  // Allow victory as a gentle fallback if user holds index+middle slightly apart for converge
-  if (stepGesture === 'converge_fingers' && currentGesture === 'victory') {
-    return true;
-  }
   return false;
 }
 
@@ -149,21 +150,15 @@ export class ComboEngine {
   private trackers = new Map<string, InternalTracker>();
   private prevPalm: { x: number; y: number; time: number } | null = null;
   private activeHud: ComboProgressState | null = null;
-  private lastTriggeredStep: ComboStepTrigger | null = null;
 
   reset(): void {
     this.trackers.clear();
     this.prevPalm = null;
     this.activeHud = null;
-    this.lastTriggeredStep = null;
   }
 
   getActiveHud(): ComboProgressState | null {
     return this.activeHud;
-  }
-
-  getLastStepEffect(): ComboStepTrigger | null {
-    return this.lastTriggeredStep;
   }
 
   update(
@@ -175,7 +170,6 @@ export class ComboEngine {
   ): { triggered: ComboStepTrigger[]; hud: ComboProgressState | null } {
     const triggered: ComboStepTrigger[] = [];
 
-    // Estimate normalized hand velocity for Snap & Detonate launch vector
     let vx = 0;
     let vy = 0;
     if (this.prevPalm) {
@@ -197,16 +191,25 @@ export class ComboEngine {
 
       let t = this.trackers.get(combo.id);
       if (!t) {
-        t = { stepIndex: 0, holdStartedAt: null, expiresAt: 0, completedUntil: 0 };
+        t = {
+          stepIndex: 0,
+          holdStartedAt: null,
+          matchFrames: 0,
+          missFrames: 0,
+          expiresAt: 0,
+          completedUntil: 0,
+        };
         this.trackers.set(combo.id, t);
       }
 
-      // Reset after completed banner lingers briefly
+      // Linger completion HUD briefly before resetting
       if (t.completedUntil > 0) {
         if (now >= t.completedUntil) {
           t.completedUntil = 0;
           t.stepIndex = 0;
           t.holdStartedAt = null;
+          t.matchFrames = 0;
+          t.missFrames = 0;
           t.expiresAt = 0;
         } else {
           bestHud = {
@@ -222,50 +225,64 @@ export class ComboEngine {
         }
       }
 
-      // Timeout check for active sequence
+      // Sequence timeout check
       if (t.stepIndex > 0 && now > t.expiresAt) {
         t.stepIndex = 0;
         t.holdStartedAt = null;
+        t.matchFrames = 0;
+        t.missFrames = 0;
         t.expiresAt = 0;
       }
 
       const expectedStep = combo.steps[t.stepIndex];
-      const matches = expectedStep && gesture !== 'none' && stepMatchesGesture(expectedStep.gesture, gesture);
+      const matches =
+        expectedStep && gesture !== 'none' && stepMatchesGesture(expectedStep.gesture, gesture);
 
       if (matches && expectedStep) {
-        // For stepIndex > 0, avoid instantly skipping through step 4 with the previous step's pose
+        t.missFrames = 0;
+        t.matchFrames += 1;
         if (t.holdStartedAt === null) {
           t.holdStartedAt = now;
         }
+
         const heldMs = now - t.holdStartedAt;
-        if (heldMs >= Math.max(0, expectedStep.holdMs)) {
+        const requiredHold = Math.max(0, expectedStep.holdMs);
+        const requiredFrames = requiredHold > 0 ? MIN_MATCH_FRAMES : 1;
+
+        if (heldMs >= requiredHold && t.matchFrames >= requiredFrames) {
           const isFinal = t.stepIndex === combo.steps.length - 1;
-          const ev: ComboStepTrigger = {
+          triggered.push({
             comboId: combo.id,
             stepIndex: t.stepIndex,
             step: expectedStep,
             vx,
             vy,
             isFinal,
-          };
-          triggered.push(ev);
-          this.lastTriggeredStep = ev;
+          });
 
           t.holdStartedAt = null;
+          t.matchFrames = 0;
+          t.missFrames = 0;
+
           if (isFinal) {
             t.stepIndex = combo.steps.length;
-            t.completedUntil = now + 2200;
+            t.completedUntil = now + 2400;
           } else {
             t.stepIndex += 1;
-            const nextTimeout = combo.steps[t.stepIndex]?.timeoutMs ?? 5000;
+            const nextTimeout = combo.steps[t.stepIndex]?.timeoutMs ?? 6500;
             t.expiresAt = now + nextTimeout;
           }
         }
-      } else {
-        t.holdStartedAt = null;
+      } else if (t.holdStartedAt !== null) {
+        // Hysteresis grace frames prevent single-frame tracking hiccups from dropping a step
+        t.missFrames += 1;
+        if (t.missFrames > GRACE_MISS_FRAMES) {
+          t.holdStartedAt = null;
+          t.matchFrames = 0;
+          t.missFrames = 0;
+        }
       }
 
-      // Keep active combo visible in HUD when at least step 1 has fired
       if (t.stepIndex > 0) {
         const candidate: ComboProgressState = {
           comboId: combo.id,
