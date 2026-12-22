@@ -14,13 +14,16 @@ import {
 } from './effects';
 import { deleteMediaAsset, putMediaAsset } from './mediaStore';
 import type { AudioTriggerMode } from './audioEngine';
+import type { ComboDef } from './comboEngine';
 import GestureBuilder from './GestureBuilder';
+import ComboBuilder from './ComboBuilder';
 
 interface SettingsDrawerProps {
   open: boolean;
   onClose: () => void;
   settings: GestureSettings;
   customGestures: CustomGestureDef[];
+  combos: ComboDef[];
   muted: boolean;
   onToggleMute: () => void;
   onUpdateSetting: <K extends keyof GestureEffectConfig>(
@@ -33,6 +36,8 @@ interface SettingsDrawerProps {
   onSaveCustomGesture: (gesture: CustomGestureDef) => void;
   onDeleteCustomGesture: (gestureId: string) => void;
   onTestGesture: (gestureId: string) => void;
+  onChangeCombos: (next: ComboDef[]) => void;
+  onTestCombo: (combo: ComboDef) => void;
 }
 
 export default function SettingsDrawer({
@@ -40,6 +45,7 @@ export default function SettingsDrawer({
   onClose,
   settings,
   customGestures,
+  combos,
   muted,
   onToggleMute,
   onUpdateSetting,
@@ -48,8 +54,10 @@ export default function SettingsDrawer({
   onSaveCustomGesture,
   onDeleteCustomGesture,
   onTestGesture,
+  onChangeCombos,
+  onTestCombo,
 }: SettingsDrawerProps) {
-  const [tab, setTab] = useState<'effects' | 'gestures'>('effects');
+  const [tab, setTab] = useState<'effects' | 'combos' | 'gestures'>('effects');
   const [uploadError, setUploadError] = useState<string | null>(null);
 
   if (!open) return null;
@@ -144,7 +152,7 @@ export default function SettingsDrawer({
       </div>
 
       {/* Tabs */}
-      <div className="grid grid-cols-2 border-b border-white/10 bg-white/[0.02] p-1.5 text-xs font-medium">
+      <div className="grid grid-cols-3 border-b border-white/10 bg-white/[0.02] p-1.5 text-xs font-medium">
         <button
           type="button"
           onClick={() => setTab('effects')}
@@ -152,7 +160,18 @@ export default function SettingsDrawer({
             tab === 'effects' ? 'bg-sky-500/25 text-sky-100' : 'text-neutral-400 hover:text-white'
           }`}
         >
-          Hiệu ứng & Âm thanh
+          Hiệu ứng
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab('combos')}
+          className={`rounded-lg py-1.5 transition cursor-pointer ${
+            tab === 'combos'
+              ? 'bg-violet-500/25 text-violet-100'
+              : 'text-neutral-400 hover:text-white'
+          }`}
+        >
+          Combos ({combos.length})
         </button>
         <button
           type="button"
@@ -161,7 +180,7 @@ export default function SettingsDrawer({
             tab === 'gestures' ? 'bg-sky-500/25 text-sky-100' : 'text-neutral-400 hover:text-white'
           }`}
         >
-          Cử chỉ tùy chỉnh ({customGestures.length})
+          Cử chỉ ({customGestures.length})
         </button>
       </div>
 
@@ -173,7 +192,14 @@ export default function SettingsDrawer({
 
       {/* Body */}
       <div className="flex-1 space-y-3 overflow-y-auto p-4">
-        {tab === 'gestures' ? (
+        {tab === 'combos' ? (
+          <ComboBuilder
+            combos={combos}
+            customGestures={customGestures}
+            onChangeCombos={onChangeCombos}
+            onTestCombo={onTestCombo}
+          />
+        ) : tab === 'gestures' ? (
           <GestureBuilder
             customGestures={customGestures}
             getLatestLandmarks={getLatestLandmarks}

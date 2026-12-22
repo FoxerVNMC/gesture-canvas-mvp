@@ -6,6 +6,7 @@ import {
   classifyGesture,
   drawHandSkeleton,
   getGestureLabel,
+  getPalmCenter,
   lerpHands,
   loadCustomGestures,
   loadHandLandmarker,
@@ -24,6 +25,13 @@ import {
   type GestureEffectConfig,
   type GestureSettings,
 } from './effects';
+import {
+  ComboEngine,
+  loadCombos,
+  saveCombos,
+  type ComboDef,
+  type ComboProgressState,
+} from './comboEngine';
 import { AudioEngine } from './audioEngine';
 import { deleteMediaAsset } from './mediaStore';
 import {
@@ -35,21 +43,23 @@ import {
 import SettingsDrawer from './SettingsDrawer';
 
 type SourceMode = 'none' | 'webcam' | 'phone';
+type FitMode = 'contain' | 'cover';
 
 // Throttle MediaPipe detection to ~22 FPS so the 60fps Canvas loop stays smooth
 const DETECT_INTERVAL_MS = 45;
 
-function getCoverRect(vw: number, vh: number, cw: number, ch: number) {
+function getVideoRect(vw: number, vh: number, cw: number, ch: number, fitMode: FitMode) {
   const videoRatio = vw / vh;
   const canvasRatio = cw / ch;
-  if (videoRatio > canvasRatio) {
-    const dh = ch;
-    const dw = ch * videoRatio;
-    return { dx: (cw - dw) / 2, dy: 0, dw, dh };
+  const useWidthFit = fitMode === 'contain' ? videoRatio > canvasRatio : videoRatio < canvasRatio;
+  if (useWidthFit) {
+    const dw = cw;
+    const dh = cw / videoRatio;
+    return { dx: 0, dy: (ch - dh) / 2, dw, dh };
   }
-  const dw = cw;
-  const dh = cw / videoRatio;
-  return { dx: 0, dy: (ch - dh) / 2, dw, dh };
+  const dh = ch;
+  const dw = ch * videoRatio;
+  return { dx: (cw - dw) / 2, dy: 0, dw, dh };
 }
 
 function mapLandmarksToCanvas(
@@ -75,28 +85,37 @@ export default function App() {
   const landmarkerRef = useRef<HandLandmarker | null>(null);
   const effectsRef = useRef(new EffectsEngine());
   const audioRef = useRef(new AudioEngine());
+  const comboEngineRef = useRef(new ComboEngine());
   const localStreamRef = useRef<MediaStream | null>(null);
   const stageConnRef = useRef<StageConnection | null>(null);
   const lastVideoTimeRef = useRef(-1);
   const latestRawLandmarksRef = useRef<NormalizedLandmark[] | null>(null);
   const showSkeletonRef = useRef(true);
   const sourceModeRef = useRef<SourceMode>('none');
+  const fitModeRef = useRef<FitMode>('contain');
+  const phoneFacingModeRef = useRef<'user' | 'environment'>('environment');
+  const testComboTimersRef = useRef<number[]>([]);
 
   const [sourceMode, setSourceMode] = useState<SourceMode>('none');
+  const [fitMode, setFitMode] = useState<FitMode>('contain');
   const [gesture, setGesture] = useState<GestureId>('none');
   const [showSkeleton, setShowSkeleton] = useState(true);
   const [muted, setMuted] = useState(false);
+  const [comboHud, setComboHud] = useState<ComboProgressState | null>(null);
   const [modelStatus, setModelStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Settings & custom gestures persisted in localStorage
+  // Settings, custom gestures & combos persisted in localStorage
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settings, setSettings] = useState<GestureSettings>(() => loadSettings());
   const [customGestures, setCustomGestures] = useState<CustomGestureDef[]>(() =>
     loadCustomGestures(),
   );
+  const [combos, setCombos] = useState<ComboDef[]>(() => loadCombos());
+
   const settingsRef = useRef<GestureSettings>(settings);
   const customGesturesRef = useRef<CustomGestureDef[]>(customGestures);
+  const combosRef = useRef<ComboDef[]>(combos);
 
   // Phone QR modal state
   const [qrOpen, setQrOpen] = useState(false);
@@ -114,6 +133,10 @@ export default function App() {
   }, [sourceMode]);
 
   useEffect(() => {
+    fitModeRef.current = fitMode;
+  }, [fitMode]);
+
+  useEffect(() => {
     audioRef.current.setMuted(muted);
   }, [muted]);
 
@@ -127,6 +150,11 @@ export default function App() {
     customGesturesRef.current = customGestures;
     saveCustomGestures(customGestures);
   }, [customGestures]);
+
+  useEffect(() => {
+    combosRef.current = combos;
+    saveCombos(combos);
+  }, [combos]);
 
   const updateGestureSetting = <K extends keyof GestureEffectConfig>(
     gestureId: string,
@@ -169,11 +197,10 @@ export default function App() {
 
   const handleResetSettings = () => {
     const defaults = cloneDefaultSettings();
-    setSettings((prev) => {
+    setSettings(() => {
       const next: GestureSettings = { ...defaults };
-      // Preserve entries for existing custom gestures with default effect config
       for (const cg of customGesturesRef.current) {
-        next[cg.id] = prev[cg.id] ? createDefaultCustomEffectConfig() : createDefaultCustomEffectConfig();
+        next[cg.id] = createDefaultCustomEffectConfig();
       }
       return next;
     });
@@ -189,6 +216,49 @@ export default function App() {
     if (cfg.audioAssetId) {
       void audioRef.current.testPlay(cfg.audioAssetId, cfg.audioVolume ?? 0.8);
     }
+  };
+
+  const handleTestCombo = (combo: ComboDef) => {
+    testComboTimersRef.current.forEach((id) => window.clearTimeout(id));
+    testComboTimersRef.current = [];
+    const canvas = canvasRef.current;
+    const width = canvas?.width || window.innerWidth;
+    const height = canvas?.height || window.innerHeight;
+
+    combo.steps.forEach((step, idx) => {
+      const timer = window.setTimeout(() => {
+        const now = performance.now();
+        const isLast = idx === combo.steps.length - 1;
+        setComboHud({
+          comboId: combo.id,
+          comboName: combo.name,
+          currentStepIndex: isLast ? combo.steps.length : idx + 1,
+          totalSteps: combo.steps.length,
+          stepLabels: combo.steps.map((s) => s.phaseLabel),
+          expiresAt: now + (isLast ? 2000 : 1200),
+          completedAt: isLast ? now : undefined,
+        });
+        effectsRef.current.triggerComboStep(
+          step.effect,
+          step.color,
+          width / 2,
+          height / 2,
+          0,
+          -1,
+          width,
+          height,
+          now,
+        );
+        if (step.audioAssetId) {
+          void audioRef.current.testPlay(step.audioAssetId, step.audioVolume ?? 0.9);
+        }
+        if (isLast) {
+          const clearTimer = window.setTimeout(() => setComboHud(null), 2000);
+          testComboTimersRef.current.push(clearTimer);
+        }
+      }, idx * 720);
+      testComboTimersRef.current.push(timer);
+    });
   };
 
   const stopLocalWebcam = () => {
@@ -244,8 +314,8 @@ export default function App() {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: 'user',
-          width: { ideal: 640 },
-          height: { ideal: 480 },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
           frameRate: { ideal: 24, max: 30 },
         },
         audio: false,
@@ -255,6 +325,7 @@ export default function App() {
       await attachStreamToVideo(stream);
       setSourceMode('webcam');
       effectsRef.current.clear();
+      comboEngineRef.current.reset();
       await ensureModelLoaded();
     } catch {
       setErrorMsg('Không thể mở webcam. Hãy cấp quyền camera cho trình duyệt.');
@@ -309,17 +380,24 @@ export default function App() {
           setQrOpen(false);
         }
       },
+      onMeta: (meta) => {
+        if (meta.facingMode) {
+          phoneFacingModeRef.current = meta.facingMode;
+        }
+      },
       onStream: async (stream) => {
         lastVideoTimeRef.current = -1;
         await attachStreamToVideo(stream);
         setSourceMode('phone');
         effectsRef.current.clear();
+        comboEngineRef.current.reset();
         await ensureModelLoaded();
       },
       onPeerLeft: () => {
         if (sourceModeRef.current === 'phone') {
           setSourceMode('none');
           setGesture('none');
+          setComboHud(null);
         }
       },
     });
@@ -344,6 +422,7 @@ export default function App() {
     let smoothedHands: HandDetection[] = [];
     let lastDetectTime = 0;
     let lastGestureShown: GestureId = 'none';
+    let lastHudKey = '';
 
     const resize = () => {
       canvas.width = window.innerWidth;
@@ -359,8 +438,14 @@ export default function App() {
       ctx.fillStyle = '#09090b';
       ctx.fillRect(0, 0, width, height);
 
+      // Apply damped screen shake during Hollow Purple charge & detonation
+      const shake = effectsRef.current.getScreenShakeOffset();
+      ctx.save();
+      ctx.translate(shake.x, shake.y);
+
       const video = videoRef.current;
       const mode = sourceModeRef.current;
+      const mirrored = mode === 'webcam' || (mode === 'phone' && phoneFacingModeRef.current === 'user');
       const hasVideo =
         mode !== 'none' &&
         video &&
@@ -369,16 +454,26 @@ export default function App() {
         video.videoHeight > 0;
 
       if (hasVideo && video) {
-        const { dx, dy, dw, dh } = getCoverRect(video.videoWidth, video.videoHeight, width, height);
+        const { dx, dy, dw, dh } = getVideoRect(
+          video.videoWidth,
+          video.videoHeight,
+          width,
+          height,
+          fitModeRef.current,
+        );
 
         ctx.save();
-        ctx.translate(width, 0);
-        ctx.scale(-1, 1);
-        ctx.globalAlpha = 0.42;
-        ctx.drawImage(video, width - (dx + dw), dy, dw, dh);
+        ctx.globalAlpha = 0.52;
+        if (mirrored) {
+          ctx.translate(width, 0);
+          ctx.scale(-1, 1);
+          ctx.drawImage(video, width - (dx + dw), dy, dw, dh);
+        } else {
+          ctx.drawImage(video, dx, dy, dw, dh);
+        }
         ctx.restore();
 
-        ctx.fillStyle = 'rgba(9, 9, 11, 0.35)';
+        ctx.fillStyle = 'rgba(9, 9, 11, 0.25)';
         ctx.fillRect(0, 0, width, height);
 
         const landmarker = landmarkerRef.current;
@@ -394,7 +489,7 @@ export default function App() {
           latestRawLandmarksRef.current = rawHands[0] ?? null;
 
           targetHands = rawHands.map((raw) => {
-            const mapped = mapLandmarksToCanvas(raw, dx, dy, dw, dh, width, height, true);
+            const mapped = mapLandmarksToCanvas(raw, dx, dy, dw, dh, width, height, mirrored);
             const classified = classifyGesture(raw, customGesturesRef.current);
             return {
               landmarks: mapped,
@@ -408,10 +503,44 @@ export default function App() {
           );
           audioRef.current.syncGestures(activeSet, settingsRef.current, now);
 
-          const primaryGesture = targetHands[0]?.gesture ?? 'none';
+          const primaryHand = targetHands[0];
+          const primaryGesture = primaryHand?.gesture ?? 'none';
           if (primaryGesture !== lastGestureShown) {
             lastGestureShown = primaryGesture;
             setGesture(primaryGesture);
+          }
+
+          // Update Gesture Sequence / Combo Engine (does not block standalone gestures)
+          const palm = primaryHand ? getPalmCenter(primaryHand.landmarks) : { x: 0.5, y: 0.5 };
+          const { triggered, hud } = comboEngineRef.current.update(
+            combosRef.current,
+            primaryGesture,
+            palm.x * width,
+            palm.y * height,
+            now,
+          );
+
+          for (const ev of triggered) {
+            effectsRef.current.triggerComboStep(
+              ev.step.effect,
+              ev.step.color,
+              palm.x * width,
+              palm.y * height,
+              ev.vx,
+              ev.vy,
+              width,
+              height,
+              now,
+            );
+            if (ev.step.audioAssetId) {
+              void audioRef.current.testPlay(ev.step.audioAssetId, ev.step.audioVolume ?? 0.9);
+            }
+          }
+
+          const hudKey = hud ? `${hud.comboId}:${hud.currentStepIndex}:${Boolean(hud.completedAt)}` : '';
+          if (hudKey !== lastHudKey) {
+            lastHudKey = hudKey;
+            setComboHud(hud);
           }
         }
 
@@ -443,6 +572,7 @@ export default function App() {
         }
       }
 
+      ctx.restore();
       rafId = requestAnimationFrame(loop);
     };
 
@@ -451,6 +581,7 @@ export default function App() {
     return () => {
       cancelAnimationFrame(rafId);
       window.removeEventListener('resize', resize);
+      testComboTimersRef.current.forEach((id) => window.clearTimeout(id));
       stopLocalWebcam();
       stopPhoneConnection();
       audioRef.current.stopAll();
@@ -479,7 +610,7 @@ export default function App() {
       />
       <canvas ref={canvasRef} className="block h-full w-full" />
 
-      {/* Top-left: Gesture badge + Skeleton toggle + Global Mute toggle */}
+      {/* Top-left: Gesture badge + Skeleton toggle + Fit/Fill + Mute */}
       <div className="fixed left-4 top-4 z-20 flex flex-wrap items-center gap-2">
         <div className="flex items-center gap-2 rounded-full border border-white/15 bg-black/55 px-4 py-2 text-sm font-medium backdrop-blur-md">
           <span
@@ -507,6 +638,15 @@ export default function App() {
 
         <button
           type="button"
+          onClick={() => setFitMode((v) => (v === 'contain' ? 'cover' : 'contain'))}
+          title="Chuyển chế độ khung hình Fit (không cắt góc) / Fill (tràn màn hình)"
+          className="rounded-full border border-white/15 bg-black/55 px-3 py-2 text-xs font-medium text-neutral-200 backdrop-blur-md hover:bg-white/10 cursor-pointer"
+        >
+          {fitMode === 'contain' ? 'Khung: Fit' : 'Khung: Fill'}
+        </button>
+
+        <button
+          type="button"
           onClick={() => setMuted((v) => !v)}
           className={`rounded-full border px-3 py-2 text-xs font-medium backdrop-blur-md transition cursor-pointer ${
             muted
@@ -514,7 +654,7 @@ export default function App() {
               : 'border-white/15 bg-black/55 text-neutral-300 hover:bg-white/10'
           }`}
         >
-          {muted ? '🔇 Đã tắt tiếng' : '🔊 Âm thanh'}
+          {muted ? '🔇 Tắt tiếng' : '🔊 Âm thanh'}
         </button>
       </div>
 
@@ -547,8 +687,8 @@ export default function App() {
         <button
           type="button"
           onClick={() => setSettingsOpen((v) => !v)}
-          title="Cài đặt cử chỉ, hiệu ứng & âm thanh"
-          aria-label="Cài đặt cử chỉ, hiệu ứng & âm thanh"
+          title="Cài đặt cử chỉ, hiệu ứng, combos & âm thanh"
+          aria-label="Cài đặt cử chỉ, hiệu ứng, combos & âm thanh"
           className={`flex h-9 w-9 items-center justify-center rounded-full border backdrop-blur-md transition cursor-pointer ${
             settingsOpen
               ? 'border-sky-400/60 bg-sky-500/25 text-sky-100'
@@ -569,6 +709,42 @@ export default function App() {
           </svg>
         </button>
       </div>
+
+      {/* Live Combo Progress HUD (shown when a sequence is active) */}
+      {comboHud && (
+        <div className="pointer-events-none fixed left-1/2 top-16 z-20 -translate-x-1/2 rounded-2xl border border-violet-400/45 bg-black/75 px-4 py-2.5 shadow-[0_0_25px_rgba(168,85,247,0.35)] backdrop-blur-md">
+          <div className="flex items-center justify-center gap-2 text-xs font-semibold text-violet-200">
+            <span>🟣 {comboHud.comboName}</span>
+            <span className="rounded-full bg-violet-500/30 px-2 py-0.5 text-[10px] text-white">
+              {comboHud.currentStepIndex}/{comboHud.totalSteps}
+            </span>
+          </div>
+          <div className="mt-1.5 flex flex-wrap items-center justify-center gap-1 text-[10px]">
+            {comboHud.stepLabels.map((label, idx) => {
+              const done = idx < comboHud.currentStepIndex;
+              const current = idx === comboHud.currentStepIndex;
+              return (
+                <span key={idx} className="flex items-center gap-1">
+                  <span
+                    className={`rounded-full px-2 py-0.5 font-medium transition ${
+                      done
+                        ? 'bg-violet-500/80 text-white'
+                        : current
+                          ? 'border border-sky-400/80 bg-sky-500/25 text-sky-100'
+                          : 'bg-white/10 text-neutral-400'
+                    }`}
+                  >
+                    {idx + 1}/{comboHud.totalSteps} {label}
+                  </span>
+                  {idx < comboHud.stepLabels.length - 1 && (
+                    <span className="text-neutral-500">→</span>
+                  )}
+                </span>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Empty state center prompt */}
       {sourceMode === 'none' && !qrOpen && (
@@ -592,7 +768,7 @@ export default function App() {
 
       {/* Subtle bottom legend */}
       <div className="pointer-events-none fixed bottom-4 left-1/2 z-10 hidden max-w-[92vw] -translate-x-1/2 items-center gap-3 overflow-hidden whitespace-nowrap rounded-full border border-white/10 bg-black/45 px-5 py-1.5 text-xs text-neutral-300 backdrop-blur-md lg:flex">
-        {legendGestureIds.map((id) => {
+        {legendGestureIds.slice(0, 6).map((id) => {
           const label = getGestureLabel(id, customGestures).split(' (')[0];
           const effLabel =
             EFFECT_OPTIONS.find((o) => o.value === settings[id]?.effect)?.label.split(' (')[0] ?? '';
@@ -604,12 +780,13 @@ export default function App() {
         })}
       </div>
 
-      {/* Settings Drawer (Effects + Audio + Custom Gesture Builder) */}
+      {/* Settings Drawer (Effects + Combos + Custom Gesture Builder) */}
       <SettingsDrawer
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         settings={settings}
         customGestures={customGestures}
+        combos={combos}
         muted={muted}
         onToggleMute={() => setMuted((v) => !v)}
         onUpdateSetting={updateGestureSetting}
@@ -618,6 +795,8 @@ export default function App() {
         onSaveCustomGesture={handleSaveCustomGesture}
         onDeleteCustomGesture={handleDeleteCustomGesture}
         onTestGesture={handleTestGesture}
+        onChangeCombos={setCombos}
+        onTestCombo={handleTestCombo}
       />
 
       {/* QR Code modal for connecting phone */}

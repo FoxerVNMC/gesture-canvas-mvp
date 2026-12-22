@@ -26,6 +26,7 @@ export function connectAsStage(
     onStatus: (status: SignalingStatus) => void;
     onStream: (stream: MediaStream) => void;
     onPeerLeft: () => void;
+    onMeta?: (meta: { facingMode?: 'user' | 'environment' }) => void;
   },
 ): StageConnection {
   let ws: WebSocket | null = null;
@@ -87,10 +88,16 @@ export function connectAsStage(
       type: string;
       sdp?: RTCSessionDescriptionInit;
       candidate?: RTCIceCandidateInit;
+      facingMode?: 'user' | 'environment';
     };
     try {
       msg = JSON.parse(event.data);
     } catch {
+      return;
+    }
+
+    if (msg.type === 'meta') {
+      callbacks.onMeta?.({ facingMode: msg.facingMode });
       return;
     }
 
@@ -144,6 +151,7 @@ export function connectAsStage(
 export interface PhoneConnection {
   sendOffer: (stream: MediaStream) => Promise<void>;
   replaceVideoTrack: (track: MediaStreamTrack) => Promise<boolean>;
+  sendMeta: (meta: { facingMode: 'user' | 'environment' }) => void;
   close: () => void;
 }
 
@@ -276,9 +284,16 @@ export function connectAsPhone(
     if (!closed) callbacks.onStatus('disconnected');
   };
 
+  const sendMeta = (meta: { facingMode: 'user' | 'environment' }) => {
+    if (ws?.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'meta', ...meta }));
+    }
+  };
+
   return {
     sendOffer,
     replaceVideoTrack,
+    sendMeta,
     close: () => {
       closed = true;
       cleanupPeer();

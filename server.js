@@ -98,7 +98,7 @@ export function attachSignalingServer(httpServer, wsPath = '/ws') {
       const otherRole = currentRole === 'stage' ? 'phone' : 'stage';
       const peer = room[otherRole];
 
-      if (msg.type === 'offer' || msg.type === 'answer' || msg.type === 'ice') {
+      if (msg.type === 'offer' || msg.type === 'answer' || msg.type === 'ice' || msg.type === 'meta') {
         send(peer, { ...msg, from: currentRole });
       }
     });

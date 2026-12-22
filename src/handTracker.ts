@@ -8,6 +8,9 @@ export type BuiltinGesture =
   | 'open_palm'
   | 'fist'
   | 'pointing_up'
+  | 'middle_up'
+  | 'converge_fingers'
+  | 'snap_flick'
   | 'victory'
   | 'thumbs_up'
   | 'pinch';
@@ -18,6 +21,9 @@ export const BUILTIN_GESTURES: BuiltinGesture[] = [
   'open_palm',
   'fist',
   'pointing_up',
+  'middle_up',
+  'converge_fingers',
+  'snap_flick',
   'victory',
   'thumbs_up',
   'pinch',
@@ -26,7 +32,10 @@ export const BUILTIN_GESTURES: BuiltinGesture[] = [
 export const BUILTIN_GESTURE_LABELS: Record<BuiltinGesture, string> = {
   open_palm: '✋ Xòe tay (Open Palm)',
   fist: '✊ Nắm tay (Fist)',
-  pointing_up: '☝️ Giơ 1 ngón trỏ (Pointing Up)',
+  pointing_up: '☝️ Ngón trỏ (Pointing Up / Blue)',
+  middle_up: '🖕 Ngón giữa (Middle Up / Red)',
+  converge_fingers: '🤞 Chụm trỏ+giữa (Converge / Purple)',
+  snap_flick: '🫰 Búng/Gập (Snap & Flick)',
   victory: '✌️ Chữ V (Victory)',
   thumbs_up: '👍 Ngón cái (Thumbs Up)',
   pinch: '🤏 Chụm ngón (Pinch)',
@@ -224,6 +233,30 @@ export function classifyGesture(
   const pinkyExtended = isFingerExtended(20, 18);
 
   const pinchDistance = dist(landmarks[4], landmarks[8]);
+  const indexMiddleDist = dist(landmarks[8], landmarks[12]);
+
+  // Converge (Purple): index & middle raised and pinched/close together
+  if (
+    indexExtended &&
+    middleExtended &&
+    !ringExtended &&
+    !pinkyExtended &&
+    indexMiddleDist < handScale * 0.46
+  ) {
+    return { gesture: 'converge_fingers', confidence: 0.92 };
+  }
+
+  // Victory (V): index & middle raised and clearly spread apart
+  if (indexExtended && middleExtended && !ringExtended && !pinkyExtended) {
+    return { gesture: 'victory', confidence: 0.9 };
+  }
+
+  // Middle Up (Red): only middle finger raised
+  if (!indexExtended && middleExtended && !ringExtended && !pinkyExtended) {
+    return { gesture: 'middle_up', confidence: 0.92 };
+  }
+
+  // Pinch: thumb tip (4) very close to index tip (8)
   if (pinchDistance < handScale * 0.34 && (middleExtended || ringExtended || !indexExtended)) {
     return { gesture: 'pinch', confidence: 0.9 };
   }
@@ -239,9 +272,6 @@ export function classifyGesture(
     return { gesture: 'thumbs_up', confidence: 0.9 };
   }
 
-  if (indexExtended && middleExtended && !ringExtended && !pinkyExtended) {
-    return { gesture: 'victory', confidence: 0.9 };
-  }
   if (indexExtended && !middleExtended && !ringExtended && !pinkyExtended) {
     return { gesture: 'pointing_up', confidence: 0.9 };
   }

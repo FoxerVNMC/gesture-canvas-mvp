@@ -11,6 +11,10 @@ export type EffectType =
   | 'aurora'
   | 'custom_particle'
   | 'custom_media'
+  | 'hp_blue'
+  | 'hp_red'
+  | 'hp_purple'
+  | 'hp_detonate'
   | 'none';
 
 export type ParticleShape = 'circle' | 'star' | 'square' | 'ring';
@@ -22,6 +26,10 @@ export const EFFECT_OPTIONS: Array<{ value: EffectType; label: string }> = [
   { value: 'shockwave', label: 'Sóng xung kích (Shockwave)' },
   { value: 'fireworks', label: 'Pháo hoa (Fireworks)' },
   { value: 'aurora', label: 'Cực quang (Aurora Burst)' },
+  { value: 'hp_blue', label: '🔵 Hollow Purple: Blue (Thương)' },
+  { value: 'hp_red', label: '🔴 Hollow Purple: Red (Hách)' },
+  { value: 'hp_purple', label: '🟣 Hollow Purple: Converge' },
+  { value: 'hp_detonate', label: '💥 Hollow Purple: Detonate' },
   { value: 'custom_particle', label: 'Hạt tùy chỉnh (Shape/Speed)' },
   { value: 'custom_media', label: 'Ảnh / GIF / Video tải lên' },
   { value: 'none', label: 'Không có (None)' },
@@ -87,6 +95,33 @@ export const DEFAULT_BUILTIN_SETTINGS: Record<string, GestureEffectConfig> = {
     intensity: 1,
     cooldownMs: 0,
     audioVolume: 0.8,
+    audioMode: 'once',
+  },
+  middle_up: {
+    enabled: true,
+    effect: 'hp_red',
+    color: '#ef4444',
+    intensity: 1,
+    cooldownMs: 0,
+    audioVolume: 0.85,
+    audioMode: 'once',
+  },
+  converge_fingers: {
+    enabled: true,
+    effect: 'hp_purple',
+    color: '#a855f7',
+    intensity: 1.2,
+    cooldownMs: 0,
+    audioVolume: 0.9,
+    audioMode: 'once',
+  },
+  snap_flick: {
+    enabled: true,
+    effect: 'hp_detonate',
+    color: '#c084fc',
+    intensity: 1.4,
+    cooldownMs: 500,
+    audioVolume: 1,
     audioMode: 'once',
   },
   victory: {
@@ -238,11 +273,25 @@ interface MediaBurst {
   maxLife: number;
 }
 
+interface EnergyOrb {
+  kind: 'blue' | 'red' | 'purple' | 'projectile';
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  radius: number;
+  targetRadius: number;
+  hue: number;
+  life: number;
+  maxLife: number;
+}
+
 const MAX_PARTICLES = 240;
 const MAX_TRAIL = 56;
 const MAX_SHOCKWAVES = 18;
 const MAX_AURORA = 14;
 const MAX_MEDIA_BURSTS = 8;
+const MAX_ENERGY_ORBS = 10;
 
 function hexToHue(hex: string): number {
   const clean = hex.replace('#', '');
@@ -283,6 +332,8 @@ export class EffectsEngine {
   private shockwaves: Shockwave[] = [];
   private auroras: AuroraOrb[] = [];
   private mediaBursts: MediaBurst[] = [];
+  private energyOrbs: EnergyOrb[] = [];
+  private shakeIntensity = 0;
   private lastTriggerMap = new Map<string, number>();
 
   // Cached decoded media elements loaded lazily from IndexedDB
@@ -295,7 +346,102 @@ export class EffectsEngine {
     this.shockwaves = [];
     this.auroras = [];
     this.mediaBursts = [];
+    this.energyOrbs = [];
+    this.shakeIntensity = 0;
     this.lastTriggerMap.clear();
+  }
+
+  getScreenShakeOffset(): { x: number; y: number } {
+    if (this.shakeIntensity < 0.25) {
+      this.shakeIntensity = 0;
+      return { x: 0, y: 0 };
+    }
+    const x = (Math.random() - 0.5) * 2 * this.shakeIntensity;
+    const y = (Math.random() - 0.5) * 2 * this.shakeIntensity;
+    this.shakeIntensity *= 0.9;
+    return { x, y };
+  }
+
+  private spawnEnergyOrb(
+    kind: EnergyOrb['kind'],
+    x: number,
+    y: number,
+    hue: number,
+    targetRadius: number,
+    maxLife: number,
+    vx = 0,
+    vy = 0,
+  ): void {
+    if (kind === 'blue' || kind === 'red' || kind === 'purple') {
+      // Refresh existing charging orb of same kind so it stays locked smoothly
+      const existing = this.energyOrbs.find((o) => o.kind === kind);
+      if (existing) {
+        existing.x += (x - existing.x) * 0.45;
+        existing.y += (y - existing.y) * 0.45;
+        existing.life = maxLife;
+        existing.maxLife = maxLife;
+        existing.targetRadius = targetRadius;
+        return;
+      }
+    }
+    if (this.energyOrbs.length >= MAX_ENERGY_ORBS) {
+      this.energyOrbs.shift();
+    }
+    this.energyOrbs.push({
+      kind,
+      x,
+      y,
+      vx,
+      vy,
+      radius: targetRadius * 0.35,
+      targetRadius,
+      hue,
+      life: maxLife,
+      maxLife,
+    });
+  }
+
+  /**
+   * Trigger a combo step VFX directly (used by ComboEngine and Test button).
+   */
+  triggerComboStep(
+    effect: EffectType,
+    color: string,
+    px: number,
+    py: number,
+    vx: number,
+    vy: number,
+    width: number,
+    height: number,
+    now: number,
+  ): void {
+    if (effect === 'none') return;
+    const tempCanvas = document.createElement('canvas');
+    tempCanvas.width = 1;
+    tempCanvas.height = 1;
+    const dummyCtx = tempCanvas.getContext('2d');
+    if (!dummyCtx) return;
+
+    const cfg: GestureEffectConfig = {
+      enabled: true,
+      effect,
+      color,
+      intensity: effect === 'hp_detonate' ? 1.5 : 1.15,
+      cooldownMs: 0,
+    };
+
+    if (effect === 'hp_detonate') {
+      // Remove charging orbs and launch a massive Hollow Purple projectile
+      this.energyOrbs = this.energyOrbs.filter((o) => o.kind === 'projectile');
+      const speed = Math.hypot(vx, vy);
+      const launchVx = speed > 0.01 ? (vx / speed) * 20 : 0;
+      const launchVy = speed > 0.01 ? (vy / speed) * 20 : -14;
+      this.spawnEnergyOrb('projectile', px, py, 275, 68, 22, launchVx, launchVy);
+      this.shakeIntensity = Math.max(this.shakeIntensity, 16);
+      return;
+    }
+
+    this.triggerEffectAt(dummyCtx, width, height, `combo_${effect}`, cfg, px, py, now, true);
   }
 
   private async ensureMediaElement(assetId: string): Promise<void> {
@@ -550,6 +696,31 @@ export class EffectsEngine {
         });
         this.spawnParticle(px, py, 0.6, 2.2 * power, (baseHue + 30) % 360, 2.6, -0.02, 55);
       }
+    } else if (cfg.effect === 'hp_blue') {
+      this.spawnEnergyOrb('blue', px, py, 200, 38 * power, 90);
+      if (Math.random() < 0.6) {
+        this.spawnParticle(px, py, 0.8, 2.6 * power, 196 + Math.random() * 18, 2.2, 0, 32);
+      }
+    } else if (cfg.effect === 'hp_red') {
+      this.spawnEnergyOrb('red', px, py, 4, 38 * power, 90);
+      if (Math.random() < 0.6) {
+        this.spawnParticle(px, py, 0.8, 2.6 * power, (352 + Math.random() * 18) % 360, 2.2, 0, 32);
+      }
+    } else if (cfg.effect === 'hp_purple') {
+      // Remove separate blue/red charging orbs as they merge into Hollow Purple
+      this.energyOrbs = this.energyOrbs.filter((o) => o.kind !== 'blue' && o.kind !== 'red');
+      this.spawnEnergyOrb('purple', px, py, 276, 62 * power, 95);
+      this.shakeIntensity = Math.max(this.shakeIntensity, 3.8 * power);
+      if (Math.random() < 0.85) {
+        const hue = Math.random() < 0.5 ? 276 : Math.random() < 0.5 ? 200 : 355;
+        this.spawnParticle(px, py, 1.4, 4.2 * power, hue, 2.6, 0, 36);
+      }
+    } else if (cfg.effect === 'hp_detonate') {
+      if (force || this.canTrigger(gestureId, Math.max(400, cfg.cooldownMs), now)) {
+        this.energyOrbs = this.energyOrbs.filter((o) => o.kind === 'projectile');
+        this.spawnEnergyOrb('projectile', px, py, 276, 72 * power, 18, 0, -13);
+        this.shakeIntensity = Math.max(this.shakeIntensity, 16 * power);
+      }
     }
   }
 
@@ -590,11 +761,15 @@ export class EffectsEngine {
 
       let px: number;
       let py: number;
-      if (cfg.effect === 'neon_trail') {
+      if (cfg.effect === 'neon_trail' || cfg.effect === 'hp_blue') {
         const tip = hand.landmarks[8];
         px = toX(tip.x);
         py = toY(tip.y);
-      } else if (cfg.effect === 'shockwave') {
+      } else if (cfg.effect === 'hp_red') {
+        const tip = hand.landmarks[12];
+        px = toX(tip.x);
+        py = toY(tip.y);
+      } else if (cfg.effect === 'shockwave' || cfg.effect === 'hp_purple') {
         const a = hand.landmarks[8];
         const b = hand.landmarks[12];
         px = (toX(a.x) + toX(b.x)) / 2;
@@ -655,6 +830,82 @@ export class EffectsEngine {
     // Additive pass without expensive shadowBlur inside tight loops
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
+
+    // Hollow Purple energy orbs (Blue / Red / Converged Purple / Launched Projectile)
+    for (let i = this.energyOrbs.length - 1; i >= 0; i--) {
+      const o = this.energyOrbs[i];
+      o.x += o.vx;
+      o.y += o.vy;
+      o.radius += (o.targetRadius - o.radius) * 0.14;
+      o.life -= 1;
+
+      if (o.life <= 0) {
+        if (o.kind === 'projectile') {
+          // Massive Hollow Purple detonation!
+          this.shakeIntensity = Math.max(this.shakeIntensity, 24);
+          for (let k = 0; k < 3; k++) {
+            if (this.shockwaves.length >= MAX_SHOCKWAVES) this.shockwaves.shift();
+            this.shockwaves.push({
+              x: o.x,
+              y: o.y,
+              radius: 18 + k * 24,
+              maxRadius: Math.max(width, height) * (0.45 + k * 0.14),
+              hue: k === 0 ? 276 : k === 1 ? 200 : 350,
+              alpha: 1,
+              speed: 11 + k * 2.5,
+            });
+          }
+          for (let k = 0; k < 48; k++) {
+            const hue = k % 3 === 0 ? 276 : k % 3 === 1 ? 200 : 355;
+            this.spawnParticle(o.x, o.y, 4, 14, hue, 3.8, 0.04, 58, k % 4 === 0 ? 'star' : 'circle');
+          }
+        }
+        this.energyOrbs.splice(i, 1);
+        continue;
+      }
+
+      const t = Math.min(1, o.life / Math.min(18, o.maxLife));
+      const pulse = 1 + Math.sin(now * 0.02 + i) * 0.11;
+      const r = o.radius * pulse;
+
+      // Outer energy aura
+      const grad = ctx.createRadialGradient(o.x, o.y, r * 0.12, o.x, o.y, r * 2.1);
+      if (o.kind === 'purple' || o.kind === 'projectile') {
+        grad.addColorStop(0, `rgba(255, 255, 255, ${0.95 * t})`);
+        grad.addColorStop(0.28, `hsla(276, 100%, 68%, ${0.85 * t})`);
+        grad.addColorStop(0.62, `hsla(292, 95%, 52%, ${0.42 * t})`);
+        grad.addColorStop(1, 'hsla(270, 95%, 45%, 0)');
+      } else {
+        grad.addColorStop(0, `rgba(255, 255, 255, ${0.9 * t})`);
+        grad.addColorStop(0.32, `hsla(${o.hue}, 100%, 62%, ${0.78 * t})`);
+        grad.addColorStop(0.7, `hsla(${o.hue}, 95%, 48%, ${0.3 * t})`);
+        grad.addColorStop(1, `hsla(${o.hue}, 95%, 45%, 0)`);
+      }
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(o.x, o.y, r * 2.1, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Concentric distortion rings
+      ctx.strokeStyle = `hsla(${o.hue}, 100%, 82%, ${0.65 * t})`;
+      ctx.lineWidth = o.kind === 'purple' || o.kind === 'projectile' ? 3 : 2;
+      ctx.beginPath();
+      ctx.arc(o.x, o.y, r * (1.05 + Math.sin(now * 0.015) * 0.12), 0, Math.PI * 2);
+      ctx.stroke();
+
+      if (o.kind === 'purple' || o.kind === 'projectile') {
+        ctx.strokeStyle = `hsla(200, 100%, 72%, ${0.5 * t})`;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(o.x, o.y, r * 1.45, now * 0.008, now * 0.008 + Math.PI * 1.4);
+        ctx.stroke();
+
+        ctx.strokeStyle = `hsla(352, 100%, 68%, ${0.5 * t})`;
+        ctx.beginPath();
+        ctx.arc(o.x, o.y, r * 1.45, -now * 0.008, -now * 0.008 + Math.PI * 1.4);
+        ctx.stroke();
+      }
+    }
 
     // Aurora burst orbs
     for (let i = this.auroras.length - 1; i >= 0; i--) {

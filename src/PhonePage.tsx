@@ -1,16 +1,60 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { connectAsPhone, type PhoneConnection, type SignalingStatus } from './webrtc';
 
-function getCameraConstraints(mode: 'user' | 'environment'): MediaStreamConstraints {
+interface ZoomCapability {
+  min?: number;
+  max?: number;
+  step?: number;
+}
+
+type ExtendedCapabilities = MediaTrackCapabilities & {
+  zoom?: ZoomCapability;
+};
+
+async function getWideCameraConstraints(mode: 'user' | 'environment'): Promise<MediaStreamConstraints> {
+  const baseVideo: MediaTrackConstraints = {
+    width: { ideal: 1280 },
+    height: { ideal: 720 },
+    frameRate: { ideal: 24, max: 30 },
+  };
+
+  // Prefer ultra-wide / wide rear lens if labeled and already permitted
+  if (mode === 'environment' && navigator.mediaDevices?.enumerateDevices) {
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const videoInputs = devices.filter((d) => d.kind === 'videoinput' && d.label);
+      const ultraWide = videoInputs.find((d) =>
+        /ultra[\s-]?wide|0\.5x|0\.6x|back.*wide/i.test(d.label),
+      );
+      if (ultraWide?.deviceId) {
+        return {
+          video: { ...baseVideo, deviceId: { exact: ultraWide.deviceId } },
+          audio: false,
+        };
+      }
+    } catch {
+      // Fall back to facingMode
+    }
+  }
+
   return {
-    video: {
-      facingMode: { ideal: mode },
-      width: { ideal: 640 },
-      height: { ideal: 480 },
-      frameRate: { ideal: 24, max: 30 },
-    },
+    video: { ...baseVideo, facingMode: { ideal: mode } },
     audio: false,
   };
+}
+
+async function applyWidestFovZoom(track: MediaStreamTrack | undefined): Promise<void> {
+  if (!track || typeof track.getCapabilities !== 'function') return;
+  try {
+    const caps = track.getCapabilities() as ExtendedCapabilities;
+    if (caps.zoom && typeof caps.zoom.min === 'number') {
+      await track.applyConstraints({
+        advanced: [{ zoom: caps.zoom.min } as MediaTrackConstraintSet],
+      });
+    }
+  } catch {
+    // Some devices/browsers don't support programmatic zoom changes
+  }
 }
 
 function getCameraErrorMessage(err: unknown, isSwitch: boolean): string {
@@ -36,6 +80,7 @@ export default function PhonePage() {
   const streamRef = useRef<MediaStream | null>(null);
   const connRef = useRef<PhoneConnection | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const facingModeRef = useRef<'user' | 'environment'>('environment');
 
   const room = useMemo(() => {
     const params = new URLSearchParams(window.location.search);
@@ -47,6 +92,10 @@ export default function PhonePage() {
   const [isSwitching, setIsSwitching] = useState(false);
   const [status, setStatus] = useState<SignalingStatus>('waiting');
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    facingModeRef.current = facingMode;
+  }, [facingMode]);
 
   const showToast = (msg: string) => {
     setToastMsg(msg);
@@ -63,6 +112,7 @@ export default function PhonePage() {
     connRef.current = connectAsPhone(room, {
       onStatus: setStatus,
       onReadyForOffer: () => {
+        connRef.current?.sendMeta({ facingMode: facingModeRef.current });
         if (streamRef.current) {
           void connRef.current?.sendOffer(streamRef.current);
         }
@@ -112,12 +162,31 @@ export default function PhonePage() {
       // Stop old track BEFORE requesting new stream (required on iOS Safari & Android)
       stopCurrentStream();
 
-      const nextStream = await navigator.mediaDevices.getUserMedia(getCameraConstraints(mode));
-      streamRef.current = nextStream;
-      setFacingMode(mode);
-      await attachPreview(nextStream);
+      let nextStream: MediaStream;
+      try {
+        const constraints = await getWideCameraConstraints(mode);
+        nextStream = await navigator.mediaDevices.getUserMedia(constraints);
+      } catch {
+        // Fallback to plain facingMode without deviceId if ultra-wide exact fails
+        nextStream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: mode },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            frameRate: { ideal: 24, max: 30 },
+          },
+          audio: false,
+        });
+      }
 
       const newVideoTrack = nextStream.getVideoTracks()[0];
+      await applyWidestFovZoom(newVideoTrack);
+
+      streamRef.current = nextStream;
+      setFacingMode(mode);
+      connRef.current?.sendMeta({ facingMode: mode });
+      await attachPreview(nextStream);
+
       if (isSwitch && newVideoTrack) {
         const replaced = await connRef.current?.replaceVideoTrack(newVideoTrack);
         if (!replaced) {
@@ -131,16 +200,23 @@ export default function PhonePage() {
     } catch (err) {
       showToast(getCameraErrorMessage(err, isSwitch));
 
-      // Attempt to restore previous camera if switching failed
       if (isSwitch) {
         try {
-          const fallbackStream = await navigator.mediaDevices.getUserMedia(
-            getCameraConstraints(previousMode),
-          );
+          const fallbackStream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { ideal: previousMode },
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+              frameRate: { ideal: 24, max: 30 },
+            },
+            audio: false,
+          });
+          const fallbackTrack = fallbackStream.getVideoTracks()[0];
+          await applyWidestFovZoom(fallbackTrack);
           streamRef.current = fallbackStream;
           setFacingMode(previousMode);
+          connRef.current?.sendMeta({ facingMode: previousMode });
           await attachPreview(fallbackStream);
-          const fallbackTrack = fallbackStream.getVideoTracks()[0];
           if (fallbackTrack) {
             const replaced = await connRef.current?.replaceVideoTrack(fallbackTrack);
             if (!replaced) {
@@ -176,16 +252,16 @@ export default function PhonePage() {
 
   return (
     <div className="relative flex h-[100dvh] w-screen flex-col items-center justify-between overflow-hidden bg-neutral-950 px-5 pt-5 pb-8 text-white">
-      {/* Live preview: only mirror horizontally on front ('user') camera */}
+      {/* Live preview: object-contain to prevent cropping, mirror only on front ('user') camera */}
       <video
         ref={videoRef}
         playsInline
         muted
-        className={`absolute inset-0 h-full w-full object-cover transition-transform duration-200 ${
+        className={`absolute inset-0 h-full w-full bg-neutral-950 object-contain transition-transform duration-200 ${
           facingMode === 'user' ? '-scale-x-100' : 'scale-x-100'
         }`}
       />
-      <div className="absolute inset-0 bg-black/35" />
+      <div className="pointer-events-none absolute inset-0 bg-black/20" />
 
       {/* Top bar: status badge + always-visible quick Switch Camera button */}
       <div className="relative z-10 flex w-full items-center justify-between gap-2">
