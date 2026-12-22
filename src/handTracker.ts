@@ -386,17 +386,27 @@ export function classifyGesture(
   const indexMiddleDist = dist2D(landmarks[8], landmarks[12]);
   const pinchDist = dist2D(landmarks[4], landmarks[8]);
 
-  // Hysteresis exit threshold for converge_fingers so it doesn't flicker between Purple & Victory
-  const convergeThreshold =
-    prevGesture === 'converge_fingers' ? palmSize * 0.44 : palmSize * 0.35;
+  // Forgiving Blue (index) extension check tolerating wrist/camera tilt and foreshortening
+  const indexVec1 = sub(landmarks[6], landmarks[5]);
+  const indexVec2 = sub(landmarks[7], landmarks[6]);
+  const indexVec3 = sub(landmarks[8], landmarks[7]);
+  const indexStraight = (cosAngle(indexVec1, indexVec2) + cosAngle(indexVec2, indexVec3)) * 0.5;
+  const indexWristRatio = mag(sub(landmarks[8], wrist)) / Math.max(1e-5, mag(sub(landmarks[6], wrist)));
+  const indexTipToMcp = mag(sub(landmarks[8], landmarks[5])) / palmSize;
+  const indexExtendedForgiving =
+    index === 'extended' || (indexStraight > 0.25 && indexWristRatio > 1.03 && indexTipToMcp > 0.58);
 
-  // Step 3 — Converge (Purple): index + middle both raised/non-curled and close together
+  // Generous Converge (Purple) threshold: dist(8,12) < 0.55 * palmSize (0.62 exit hysteresis)
+  const convergeThreshold =
+    prevGesture === 'converge_fingers' ? palmSize * 0.62 : palmSize * 0.55;
+
+  // Step 3 — Converge (Purple): index + middle both raised/non-curled and within generous distance
   if (
     index !== 'curled' &&
     middle !== 'curled' &&
     ring !== 'extended' &&
     pinky !== 'extended' &&
-    (index === 'extended' || middle === 'extended') &&
+    (indexExtendedForgiving || middle === 'extended') &&
     indexMiddleDist < convergeThreshold
   ) {
     return { gesture: 'converge_fingers', confidence: 0.94 };
@@ -404,7 +414,7 @@ export function classifyGesture(
 
   // Victory (V): index + middle extended and spread apart
   if (
-    index === 'extended' &&
+    indexExtendedForgiving &&
     middle === 'extended' &&
     ring !== 'extended' &&
     pinky !== 'extended'
@@ -422,9 +432,9 @@ export function classifyGesture(
     return { gesture: 'middle_up', confidence: 0.93 };
   }
 
-  // Step 1 — Pointing Up (Blue): forgiving — index extended, thumb optional, others curled/relaxed
+  // Step 1 — Pointing Up (Blue): very forgiving — tolerates thumb/ring/pinky splay & camera tilt
   if (
-    index === 'extended' &&
+    indexExtendedForgiving &&
     middle !== 'extended' &&
     ring !== 'extended' &&
     pinky !== 'extended'
@@ -478,6 +488,33 @@ export function getPalmCenter(landmarks: { x: number; y: number }[]): { x: numbe
     y += landmarks[id].y;
   }
   return { x: x / ids.length, y: y / ids.length };
+}
+
+/**
+ * Detect Sukuna's Malevolent Shrine two-hand sign (prayer / interlocked palms near center).
+ * Scale- and rotation-invariant across camera distances.
+ */
+export function detectShrineHandSign(rawHands: NormalizedLandmark[][]): boolean {
+  if (rawHands.length < 2) return false;
+  const a = rawHands[0];
+  const b = rawHands[1];
+
+  const palmSizeA = Math.max(0.05, dist2D(a[0], a[9]));
+  const palmSizeB = Math.max(0.05, dist2D(b[0], b[9]));
+  const avgPalm = (palmSizeA + palmSizeB) * 0.5;
+
+  const palmA = getPalmCenter(a);
+  const palmB = getPalmCenter(b);
+  const palmGap = dist2D(palmA, palmB);
+  const wristGap = dist2D(a[0], b[0]);
+  const tipsGap = dist2D(a[12], b[12]);
+
+  // Hands brought close together (prayer/clasp/interlocked base)
+  const palmsClose = palmGap < avgPalm * 1.45;
+  const wristsClose = wristGap < avgPalm * 1.65;
+  const fingersNearOrAbove = tipsGap < avgPalm * 1.85;
+
+  return palmsClose && (wristsClose || fingersNearOrAbove);
 }
 
 /**

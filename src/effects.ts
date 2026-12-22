@@ -1,6 +1,7 @@
 import { BUILTIN_GESTURES, getPalmCenter, type HandDetection } from './handTracker';
 import { getMediaAssetUrl } from './mediaStore';
 import type { AudioTriggerMode } from './audioEngine';
+import type { DomainHudState } from './domainEngine';
 
 export type EffectType =
   | 'particles'
@@ -298,11 +299,24 @@ interface PurpleLaunchState {
   impactFramesLeft: number; // 4 -> 3: black/white burst, 2 -> 1: white/black negative
 }
 
+interface SlashArc {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  life: number;
+  maxLife: number;
+  width: number;
+  crimson: boolean;
+}
+
 const MAX_PARTICLES = 220;
 const MAX_TRAIL = 52;
 const MAX_SHOCKWAVES = 20;
 const MAX_AURORA = 12;
 const MAX_MEDIA_BURSTS = 8;
+const MAX_SLASHES = 18;
+const BLUE_GRACE_MS = 320;
 
 function hexToHue(hex: string): number {
   const clean = hex.replace('#', '');
@@ -389,6 +403,11 @@ export class EffectsEngine {
   private auroras: AuroraOrb[] = [];
   private mediaBursts: MediaBurst[] = [];
   private energyOrbs: EnergyOrb[] = [];
+  private slashes: SlashArc[] = [];
+  private lastSlashAt = 0;
+  private lastBluePos: { x: number; y: number } | null = null;
+  private lastBlueAt = 0;
+  private lastBluePower = 1;
   private purpleLaunch: PurpleLaunchState | null = null;
   private clashFlashAlpha = 0;
   private hitstopUntil = 0;
@@ -481,6 +500,10 @@ export class EffectsEngine {
     this.auroras = [];
     this.mediaBursts = [];
     this.energyOrbs = [];
+    this.slashes = [];
+    this.lastSlashAt = 0;
+    this.lastBluePos = null;
+    this.lastBlueAt = 0;
     this.purpleLaunch = null;
     this.clashFlashAlpha = 0;
     this.hitstopUntil = 0;
@@ -871,10 +894,13 @@ export class EffectsEngine {
         this.spawnRadialBurst(px, py, 2, 0.5, 2 * power, (baseHue + 30) % 360, 2.4, -0.02, 55);
       }
     } else if (cfg.effect === 'hp_blue') {
-      this.spawnEnergyOrb('blue', px, py, 34 * power, 80);
-      this.spawnInwardSwirlDust(px, py, 34 * power, 198, force ? 8 : 2);
+      this.lastBluePos = { x: px, y: py };
+      this.lastBlueAt = now;
+      this.lastBluePower = power;
+      this.spawnEnergyOrb('blue', px, py, 36 * power, 120);
+      this.spawnInwardSwirlDust(px, py, 36 * power, 198, force ? 8 : 2);
     } else if (cfg.effect === 'hp_red') {
-      this.spawnEnergyOrb('red', px, py, 34 * power, 80);
+      this.spawnEnergyOrb('red', px, py, 36 * power, 120);
       // Outward repulsive sparks pushing away from Red orb
       this.spawnRadialBurst(px, py, force ? 14 : 3, 4.2 * power, 9.2 * power, 4, 2.4, 0, 24);
       if (force || Math.random() < 0.14) {
@@ -919,11 +945,18 @@ export class EffectsEngine {
     hands: HandDetection[],
     now: number,
     settings: GestureSettings,
+    domainHud?: DomainHudState,
   ): void {
     this.ensureSprites();
     const isHitstop = now < this.hitstopUntil;
 
+    // 0. Render Malevolent Shrine (Sukuna Domain Expansion) crimson-ink overlay & shrine silhouette
+    if (domainHud && (domainHud.active || domainHud.chargeProgress > 0.02)) {
+      this.renderDomainExpansion(ctx, width, height, domainHud, now);
+    }
+
     // 1. Trigger active hand gesture effects anchored strictly to CSS-pixel landmarks
+    let blueTriggeredThisFrame = false;
     if (!isHitstop) {
       for (const hand of hands) {
         if (hand.gesture === 'none') continue;
@@ -936,6 +969,7 @@ export class EffectsEngine {
           // Strictly index fingertip (landmark 8)
           px = hand.landmarks[8].x;
           py = hand.landmarks[8].y;
+          if (cfg.effect === 'hp_blue') blueTriggeredThisFrame = true;
         } else if (cfg.effect === 'hp_red') {
           // Strictly middle fingertip (landmark 12)
           px = hand.landmarks[12].x;
@@ -961,6 +995,23 @@ export class EffectsEngine {
         }
 
         this.triggerEffectAt(width, height, hand.gesture, cfg, px, py, now, false);
+      }
+
+      // Blue drop-grace buffer (~320ms): keep Blue alive at last smoothed fingertip on brief dropout
+      const hasPurpleOrLaunch =
+        Boolean(this.purpleLaunch) || this.energyOrbs.some((o) => o.kind === 'purple');
+      if (
+        !blueTriggeredThisFrame &&
+        !hasPurpleOrLaunch &&
+        this.lastBluePos &&
+        now - this.lastBlueAt <= BLUE_GRACE_MS
+      ) {
+        // Track current smoothed index tip if a hand is still visible
+        const firstHand = hands[0];
+        if (firstHand) {
+          this.lastBluePos = { x: firstHand.landmarks[8].x, y: firstHand.landmarks[8].y };
+        }
+        this.spawnEnergyOrb('blue', this.lastBluePos.x, this.lastBluePos.y, 36 * this.lastBluePower, 120);
       }
     }
 
@@ -1403,6 +1454,214 @@ export class EffectsEngine {
       ctx.fillStyle = `rgba(243, 232, 255, ${this.clashFlashAlpha})`;
       ctx.fillRect(-40, -40, width + 80, height + 80);
       this.clashFlashAlpha *= 0.78;
+    }
+
+    // Dismantle / Cleave slash arcs (Malevolent Shrine)
+    for (let i = this.slashes.length - 1; i >= 0; i--) {
+      const s = this.slashes[i];
+      if (!isHitstop) s.life -= 1;
+      if (s.life <= 0) {
+        this.slashes.splice(i, 1);
+        continue;
+      }
+      const t = s.life / s.maxLife;
+      ctx.strokeStyle = s.crimson
+        ? `rgba(239, 68, 68, ${t * 0.85})`
+        : `rgba(255, 245, 245, ${t * 0.95})`;
+      ctx.lineWidth = s.width * (0.4 + 0.9 * t);
+      ctx.beginPath();
+      ctx.moveTo(s.x1, s.y1);
+      ctx.lineTo(s.x2, s.y2);
+      ctx.stroke();
+
+      ctx.strokeStyle = `rgba(255, 255, 255, ${t})`;
+      ctx.lineWidth = Math.max(1.2, s.width * 0.28 * t);
+      ctx.beginPath();
+      ctx.moveTo(s.x1, s.y1);
+      ctx.lineTo(s.x2, s.y2);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  private renderDomainExpansion(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    domain: DomainHudState,
+    now: number,
+  ): void {
+    ctx.save();
+
+    // Charging ring while holding the two-hand shrine sign
+    if (!domain.active && domain.chargeProgress > 0.02) {
+      const cx = width * 0.5;
+      const cy = height * 0.5;
+      const r = 68;
+      ctx.strokeStyle = 'rgba(220, 38, 38, 0.35)';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#ef4444';
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * domain.chargeProgress);
+      ctx.stroke();
+
+      ctx.fillStyle = 'rgba(254, 202, 202, 0.9)';
+      ctx.font = 'bold 14px ui-sans-serif, system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('領域展開...', cx, cy + 5);
+      ctx.restore();
+      return;
+    }
+
+    // Active Malevolent Shrine fade-in / fade-out envelope
+    const fadeIn = Math.min(1, domain.elapsedMs / 450);
+    const fadeOut = Math.min(1, domain.remainingMs / 750);
+    const alpha = Math.max(0, Math.min(fadeIn, fadeOut));
+
+    // 1. Crimson-ink desaturated domain atmosphere
+    ctx.fillStyle = `rgba(22, 4, 8, ${0.68 * alpha})`;
+    ctx.fillRect(-40, -40, width + 80, height + 80);
+
+    // Crimson horizon glow
+    const horizon = ctx.createLinearGradient(0, height * 0.45, 0, height);
+    horizon.addColorStop(0, 'rgba(127, 29, 29, 0)');
+    horizon.addColorStop(0.65, `rgba(153, 27, 27, ${0.42 * alpha})`);
+    horizon.addColorStop(1, `rgba(220, 38, 38, ${0.58 * alpha})`);
+    ctx.fillStyle = horizon;
+    ctx.fillRect(0, height * 0.45, width, height * 0.55);
+
+    // 2. Rotating ritual ring & subtle kanji seal behind the shrine
+    const cx = width * 0.5;
+    const cy = height * 0.52;
+    const ringR = Math.min(width, height) * 0.34;
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(now * 0.0007);
+    ctx.strokeStyle = `rgba(239, 68, 68, ${0.38 * alpha})`;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(0, 0, ringR, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = `rgba(254, 202, 202, ${0.22 * alpha})`;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(0, 0, ringR * 0.84, 0, Math.PI * 2);
+    ctx.stroke();
+
+    const kanji = ['伏', '魔', '御', '廚', '子', '領', '域', '展', '開'];
+    ctx.fillStyle = `rgba(252, 165, 165, ${0.36 * alpha})`;
+    ctx.font = `bold ${Math.max(16, Math.round(ringR * 0.11))}px serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (let i = 0; i < kanji.length; i++) {
+      const a = (i / kanji.length) * Math.PI * 2;
+      ctx.save();
+      ctx.rotate(a);
+      ctx.fillText(kanji[i], 0, -ringR * 0.92);
+      ctx.restore();
+    }
+    ctx.restore();
+
+    // 3. Anime-style Malevolent Shrine silhouette rising from bottom-center
+    const riseOffset = (1 - fadeIn) * 140;
+    const shrineW = Math.min(width * 0.52, 420);
+    const baseY = height + riseOffset;
+    const scale = shrineW / 400;
+
+    ctx.save();
+    ctx.translate(cx, baseY);
+    ctx.scale(scale, scale);
+    ctx.globalAlpha = alpha * 0.92;
+    ctx.fillStyle = '#0c0204';
+    ctx.strokeStyle = 'rgba(220, 38, 38, 0.55)';
+    ctx.lineWidth = 2;
+
+    // Platform & stairs
+    ctx.fillRect(-170, -45, 340, 45);
+    ctx.fillRect(-130, -68, 260, 23);
+
+    // Flared torii / shrine pillars
+    ctx.fillRect(-112, -195, 22, 130);
+    ctx.fillRect(90, -195, 22, 130);
+    ctx.fillRect(-58, -195, 16, 130);
+    ctx.fillRect(42, -195, 16, 130);
+
+    // Glowing crimson inner altar arch
+    const archGrad = ctx.createRadialGradient(0, -120, 8, 0, -120, 90);
+    archGrad.addColorStop(0, `rgba(248, 113, 113, ${0.85 * alpha})`);
+    archGrad.addColorStop(0.55, `rgba(185, 28, 28, ${0.42 * alpha})`);
+    archGrad.addColorStop(1, 'rgba(127, 29, 29, 0)');
+    ctx.fillStyle = archGrad;
+    ctx.beginPath();
+    ctx.arc(0, -120, 90, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Curved pagoda lower eaves
+    ctx.fillStyle = '#0c0204';
+    ctx.beginPath();
+    ctx.moveTo(-215, -188);
+    ctx.quadraticCurveTo(-130, -205, -75, -242);
+    ctx.lineTo(75, -242);
+    ctx.quadraticCurveTo(130, -205, 215, -188);
+    ctx.lineTo(188, -172);
+    ctx.lineTo(-188, -172);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Upper pagoda roof spire
+    ctx.beginPath();
+    ctx.moveTo(-148, -244);
+    ctx.quadraticCurveTo(-78, -262, -40, -300);
+    ctx.lineTo(40, -300);
+    ctx.quadraticCurveTo(78, -262, 148, -244);
+    ctx.lineTo(124, -230);
+    ctx.lineTo(-124, -230);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Roof crown horns / ridge finial
+    ctx.fillRect(-6, -338, 12, 42);
+    ctx.beginPath();
+    ctx.moveTo(-36, -310);
+    ctx.lineTo(0, -296);
+    ctx.lineTo(36, -310);
+    ctx.lineTo(0, -304);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.restore();
+
+    // 4. Spawn continuous Dismantle / Cleave slash arcs across viewport
+    if (now - this.lastSlashAt > 95) {
+      this.lastSlashAt = now;
+      if (this.slashes.length >= MAX_SLASHES) this.slashes.shift();
+      const angle = (Math.random() - 0.5) * Math.PI * 0.85;
+      const mx = Math.random() * width;
+      const my = Math.random() * height * 0.88;
+      const len = 180 + Math.random() * (Math.min(width, height) * 0.65);
+      const dx = Math.cos(angle) * len * 0.5;
+      const dy = Math.sin(angle) * len * 0.5;
+      this.slashes.push({
+        x1: mx - dx,
+        y1: my - dy,
+        x2: mx + dx,
+        y2: my + dy,
+        life: 11,
+        maxLife: 11,
+        width: 3 + Math.random() * 5,
+        crimson: Math.random() < 0.5,
+      });
+      this.spawnRadialBurst(mx, my, 4, 2, 7, Math.random() < 0.5 ? 2 : 0, 2.2, 0, 18);
+      this.shakeIntensity = Math.max(this.shakeIntensity, 3.8);
     }
 
     ctx.restore();

@@ -15,6 +15,7 @@ import {
 import { deleteMediaAsset, putMediaAsset } from './mediaStore';
 import type { AudioTriggerMode } from './audioEngine';
 import type { ComboDef } from './comboEngine';
+import type { DomainConfig } from './domainEngine';
 import GestureBuilder from './GestureBuilder';
 import ComboBuilder from './ComboBuilder';
 
@@ -24,6 +25,7 @@ interface SettingsDrawerProps {
   settings: GestureSettings;
   customGestures: CustomGestureDef[];
   combos: ComboDef[];
+  domainConfig: DomainConfig;
   muted: boolean;
   onToggleMute: () => void;
   onUpdateSetting: <K extends keyof GestureEffectConfig>(
@@ -38,6 +40,8 @@ interface SettingsDrawerProps {
   onTestGesture: (gestureId: string) => void;
   onChangeCombos: (next: ComboDef[]) => void;
   onTestCombo: (combo: ComboDef) => void;
+  onChangeDomainConfig: (next: DomainConfig) => void;
+  onTriggerDomain: () => void;
 }
 
 export default function SettingsDrawer({
@@ -46,6 +50,7 @@ export default function SettingsDrawer({
   settings,
   customGestures,
   combos,
+  domainConfig,
   muted,
   onToggleMute,
   onUpdateSetting,
@@ -56,6 +61,8 @@ export default function SettingsDrawer({
   onTestGesture,
   onChangeCombos,
   onTestCombo,
+  onChangeDomainConfig,
+  onTriggerDomain,
 }: SettingsDrawerProps) {
   const [tab, setTab] = useState<'effects' | 'combos' | 'gestures'>('effects');
   const [uploadError, setUploadError] = useState<string | null>(null);
@@ -193,12 +200,118 @@ export default function SettingsDrawer({
       {/* Body */}
       <div className="flex-1 space-y-3 overflow-y-auto p-4">
         {tab === 'combos' ? (
-          <ComboBuilder
-            combos={combos}
-            customGestures={customGestures}
-            onChangeCombos={onChangeCombos}
-            onTestCombo={onTestCombo}
-          />
+          <div className="space-y-4">
+            {/* Sukuna Domain Expansion: Malevolent Shrine Config */}
+            <div className="space-y-2 rounded-xl border border-rose-500/35 bg-rose-950/25 p-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <label className="flex items-center gap-2 font-semibold text-rose-100 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={domainConfig.enabled}
+                    onChange={(e) =>
+                      onChangeDomainConfig({ ...domainConfig, enabled: e.target.checked })
+                    }
+                    className="h-3.5 w-3.5 accent-rose-500"
+                  />
+                  <span>⛩️ Phục Ma Ngự Trù Tử (Domain)</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={onTriggerDomain}
+                  className="rounded-md border border-rose-400/50 bg-rose-600/35 px-2.5 py-0.5 text-[10px] font-semibold text-rose-50 hover:bg-rose-600/55 cursor-pointer"
+                >
+                  Test (D)
+                </button>
+              </div>
+              <p className="text-[10px] text-rose-200/75">
+                Chắp 2 tay giữ ~{(domainConfig.holdMs / 1000).toFixed(2)}s hoặc bấm nút Domain / phím <b>D</b>.
+              </p>
+              <div className="grid grid-cols-2 gap-2 text-[10px] text-neutral-300">
+                <label className="flex flex-col gap-1">
+                  <span>Thời lượng: {(domainConfig.durationMs / 1000).toFixed(1)}s</span>
+                  <input
+                    type="range"
+                    min={5000}
+                    max={8000}
+                    step={500}
+                    value={domainConfig.durationMs}
+                    onChange={(e) =>
+                      onChangeDomainConfig({ ...domainConfig, durationMs: Number(e.target.value) })
+                    }
+                    className="accent-rose-500"
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span>Giữ tay: {domainConfig.holdMs}ms</span>
+                  <input
+                    type="range"
+                    min={250}
+                    max={1000}
+                    step={50}
+                    value={domainConfig.holdMs}
+                    onChange={(e) =>
+                      onChangeDomainConfig({ ...domainConfig, holdMs: Number(e.target.value) })
+                    }
+                    className="accent-rose-500"
+                  />
+                </label>
+              </div>
+              <div className="flex items-center justify-between gap-2 pt-0.5 text-[10px]">
+                <label className="cursor-pointer rounded border border-rose-400/40 bg-rose-500/20 px-2 py-0.5 text-rose-100 hover:bg-rose-500/30">
+                  + Shrine BGM/SFX
+                  <input
+                    type="file"
+                    accept="audio/*"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!file) return;
+                      try {
+                        const saved = await putMediaAsset(file);
+                        if (domainConfig.audioAssetId) void deleteMediaAsset(domainConfig.audioAssetId);
+                        onChangeDomainConfig({
+                          ...domainConfig,
+                          audioAssetId: saved.id,
+                          audioName: saved.name,
+                        });
+                      } catch {
+                        setUploadError('Không thể lưu Shrine audio vào IndexedDB.');
+                      }
+                    }}
+                  />
+                </label>
+                {domainConfig.audioName ? (
+                  <div className="flex min-w-0 items-center gap-1">
+                    <span className="truncate text-emerald-300">{domainConfig.audioName}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (domainConfig.audioAssetId) void deleteMediaAsset(domainConfig.audioAssetId);
+                        onChangeDomainConfig({
+                          ...domainConfig,
+                          audioAssetId: undefined,
+                          audioName: undefined,
+                        });
+                      }}
+                      className="shrink-0 text-rose-300 hover:underline cursor-pointer"
+                    >
+                      Xóa
+                    </button>
+                  </div>
+                ) : (
+                  <span className="text-neutral-500">Chưa có SFX</span>
+                )}
+              </div>
+            </div>
+
+            <ComboBuilder
+              combos={combos}
+              customGestures={customGestures}
+              onChangeCombos={onChangeCombos}
+              onTestCombo={onTestCombo}
+            />
+          </div>
         ) : tab === 'gestures' ? (
           <GestureBuilder
             customGestures={customGestures}

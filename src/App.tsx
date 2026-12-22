@@ -4,6 +4,7 @@ import type { HandLandmarker, NormalizedLandmark } from '@mediapipe/tasks-vision
 import {
   BUILTIN_GESTURES,
   classifyGesture,
+  detectShrineHandSign,
   drawHandSkeleton,
   getGestureLabel,
   getPalmCenter,
@@ -35,6 +36,13 @@ import {
   type ComboDef,
   type ComboProgressState,
 } from './comboEngine';
+import {
+  DomainEngine,
+  loadDomainConfig,
+  saveDomainConfig,
+  type DomainConfig,
+  type DomainHudState,
+} from './domainEngine';
 import { AudioEngine } from './audioEngine';
 import { deleteMediaAsset } from './mediaStore';
 import {
@@ -57,6 +65,7 @@ export default function App() {
   const effectsRef = useRef(new EffectsEngine());
   const audioRef = useRef(new AudioEngine());
   const comboEngineRef = useRef(new ComboEngine());
+  const domainEngineRef = useRef(new DomainEngine());
   const localStreamRef = useRef<MediaStream | null>(null);
   const stageConnRef = useRef<StageConnection | null>(null);
   const lastVideoTimeRef = useRef(-1);
@@ -66,6 +75,13 @@ export default function App() {
   const fitModeRef = useRef<FitMode>('contain');
   const phoneFacingModeRef = useRef<'user' | 'environment'>('environment');
   const testComboTimersRef = useRef<number[]>([]);
+  const domainHudRef = useRef<DomainHudState>({
+    active: false,
+    chargeProgress: 0,
+    remainingMs: 0,
+    elapsedMs: 0,
+    durationMs: 6500,
+  });
 
   const [sourceMode, setSourceMode] = useState<SourceMode>('none');
   const [fitMode, setFitMode] = useState<FitMode>('contain');
@@ -73,20 +89,23 @@ export default function App() {
   const [showSkeleton, setShowSkeleton] = useState(true);
   const [muted, setMuted] = useState(false);
   const [comboHud, setComboHud] = useState<ComboProgressState | null>(null);
+  const [domainHud, setDomainHud] = useState<DomainHudState>(domainHudRef.current);
   const [modelStatus, setModelStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Settings, custom gestures & combos persisted in localStorage
+  // Settings, custom gestures, combos & domain persisted in localStorage
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settings, setSettings] = useState<GestureSettings>(() => loadSettings());
   const [customGestures, setCustomGestures] = useState<CustomGestureDef[]>(() =>
     loadCustomGestures(),
   );
   const [combos, setCombos] = useState<ComboDef[]>(() => loadCombos());
+  const [domainConfig, setDomainConfig] = useState<DomainConfig>(() => loadDomainConfig());
 
   const settingsRef = useRef<GestureSettings>(settings);
   const customGesturesRef = useRef<CustomGestureDef[]>(customGestures);
   const combosRef = useRef<ComboDef[]>(combos);
+  const domainConfigRef = useRef<DomainConfig>(domainConfig);
 
   // Phone QR modal state
   const [qrOpen, setQrOpen] = useState(false);
@@ -126,6 +145,64 @@ export default function App() {
     combosRef.current = combos;
     saveCombos(combos);
   }, [combos]);
+
+  useEffect(() => {
+    domainConfigRef.current = domainConfig;
+    saveDomainConfig(domainConfig);
+  }, [domainConfig]);
+
+  const handleTriggerDomain = () => {
+    const now = performance.now();
+    const ok = domainEngineRef.current.activate(domainConfigRef.current, now);
+    if (ok && domainConfigRef.current.audioAssetId) {
+      void audioRef.current.testPlay(
+        domainConfigRef.current.audioAssetId,
+        domainConfigRef.current.audioVolume,
+      );
+    }
+  };
+
+  const handleFireHollowPurple = () => {
+    const now = performance.now();
+    const width = window.innerWidth;
+    const height = window.innerHeight;
+    const ev = comboEngineRef.current.forceCompleteHollowPurple(combosRef.current, now);
+    if (ev) {
+      const lm = latestRawLandmarksRef.current;
+      const ax = width / 2;
+      const ay = lm ? height * 0.48 : height / 2;
+      effectsRef.current.triggerComboStep(
+        'hp_detonate',
+        ev.step.color,
+        ax,
+        ay,
+        0,
+        -2,
+        width,
+        height,
+        now,
+      );
+      if (ev.step.audioAssetId) {
+        void audioRef.current.testPlay(ev.step.audioAssetId, ev.step.audioVolume ?? 1);
+      }
+      setComboHud(comboEngineRef.current.getActiveHud());
+    }
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.code === 'Space') {
+        e.preventDefault();
+        handleFireHollowPurple();
+      } else if (e.key === 'd' || e.key === 'D') {
+        handleTriggerDomain();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const updateGestureSetting = <K extends keyof GestureEffectConfig>(
     gestureId: string,
@@ -495,18 +572,24 @@ export default function App() {
             setGesture(primaryGesture);
           }
 
-          // Update Gesture Sequence / Combo Engine using exact CSS-pixel coordinates
+          // Update Gesture Sequence / Combo Engine using exact CSS-pixel coordinates + palm size
           const palm = primaryHand ? getPalmCenter(primaryHand.landmarks) : { x: width / 2, y: height / 2 };
+          const palmSizePx = primaryHand
+            ? Math.hypot(
+                primaryHand.landmarks[0].x - primaryHand.landmarks[9].x,
+                primaryHand.landmarks[0].y - primaryHand.landmarks[9].y,
+              )
+            : 0;
           const { triggered, hud } = comboEngineRef.current.update(
             combosRef.current,
             primaryGesture,
             palm.x,
             palm.y,
+            palmSizePx,
             now,
           );
 
           for (const ev of triggered) {
-            // Anchor combo step VFX strictly to the corresponding fingertip / midpoint
             let ax = palm.x;
             let ay = palm.y;
             if (primaryHand) {
@@ -543,6 +626,18 @@ export default function App() {
             lastHudKey = hudKey;
             setComboHud(hud);
           }
+
+          // Detect two-hand Malevolent Shrine sign (held ~400ms with grace frames)
+          const shrineSign = detectShrineHandSign(rawHands);
+          const domainRes = domainEngineRef.current.update(shrineSign, domainConfigRef.current, now);
+          domainHudRef.current = domainRes.hud;
+          if (domainRes.justActivated && domainConfigRef.current.audioAssetId) {
+            void audioRef.current.testPlay(
+              domainConfigRef.current.audioAssetId,
+              domainConfigRef.current.audioVolume,
+            );
+          }
+          setDomainHud(domainRes.hud);
         }
 
         // Fast lerp keeps 60fps skeleton & orb tracking silky smooth between 18fps detections
@@ -558,6 +653,19 @@ export default function App() {
         }
       }
 
+      // Keep active Domain Expansion timer smooth even without new hand-detection frames
+      if (domainEngineRef.current.isActive(now)) {
+        const res = domainEngineRef.current.update(false, domainConfigRef.current, now);
+        domainHudRef.current = res.hud;
+        if (Math.floor(now / 120) !== Math.floor((now - 16) / 120)) {
+          setDomainHud(res.hud);
+        }
+      } else if (domainHudRef.current.active) {
+        const res = domainEngineRef.current.update(false, domainConfigRef.current, now);
+        domainHudRef.current = res.hud;
+        setDomainHud(res.hud);
+      }
+
       effectsRef.current.updateAndRender(
         ctx,
         width,
@@ -565,6 +673,7 @@ export default function App() {
         smoothedHands,
         now,
         settingsRef.current,
+        domainHudRef.current,
       );
 
       if (showSkeletonRef.current) {
@@ -657,6 +766,19 @@ export default function App() {
         >
           {muted ? '🔇 Tắt tiếng' : '🔊 Âm thanh'}
         </button>
+
+        <button
+          type="button"
+          onClick={handleTriggerDomain}
+          title="Kích hoạt Lãnh Địa: Phục Ma Ngự Trù Tử (hoặc phím D / chắp 2 tay)"
+          className={`rounded-full border px-3 py-2 text-xs font-semibold backdrop-blur-md transition cursor-pointer ${
+            domainHud.active
+              ? 'border-rose-400 bg-rose-600/45 text-white shadow-[0_0_16px_rgba(239,68,68,0.65)]'
+              : 'border-rose-500/40 bg-rose-950/55 text-rose-200 hover:bg-rose-900/65'
+          }`}
+        >
+          ⛩️ Domain (D)
+        </button>
       </div>
 
       {/* Top-right: 2 camera source buttons + Settings gear button */}
@@ -711,8 +833,20 @@ export default function App() {
         </button>
       </div>
 
+      {/* Active Malevolent Shrine Domain Expansion Banner */}
+      {domainHud.active && (
+        <div className="pointer-events-none fixed left-1/2 top-16 z-20 -translate-x-1/2 rounded-2xl border border-rose-500/65 bg-black/80 px-5 py-2 text-center shadow-[0_0_28px_rgba(220,38,38,0.55)] backdrop-blur-md">
+          <div className="text-sm font-bold tracking-wider text-rose-200">
+            領域展開 · 伏魔御廚子
+          </div>
+          <div className="mt-0.5 text-[11px] font-medium text-rose-100/90">
+            Malevolent Shrine (Phục Ma Ngự Trù Tử) · {(domainHud.remainingMs / 1000).toFixed(1)}s
+          </div>
+        </div>
+      )}
+
       {/* Live Combo Progress HUD (shown when a sequence is active) */}
-      {comboHud && (
+      {comboHud && !domainHud.active && (
         <div className="pointer-events-none fixed left-1/2 top-16 z-20 -translate-x-1/2 rounded-2xl border border-violet-400/45 bg-black/75 px-4 py-2.5 shadow-[0_0_25px_rgba(168,85,247,0.35)] backdrop-blur-md">
           <div className="flex items-center justify-center gap-2 text-xs font-semibold text-violet-200">
             <span>🟣 {comboHud.comboName}</span>
@@ -744,6 +878,11 @@ export default function App() {
               );
             })}
           </div>
+          {comboHud.isPurpleCharged && (
+            <p className="mt-1.5 text-center text-[10px] font-medium text-fuchsia-200">
+              ⚡ Đẩy tay / Open Palm / Fist / phím Space để bắn!
+            </p>
+          )}
         </div>
       )}
 
@@ -781,13 +920,14 @@ export default function App() {
         })}
       </div>
 
-      {/* Settings Drawer (Effects + Combos + Custom Gesture Builder) */}
+      {/* Settings Drawer (Effects + Combos + Domain + Custom Gesture Builder) */}
       <SettingsDrawer
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         settings={settings}
         customGestures={customGestures}
         combos={combos}
+        domainConfig={domainConfig}
         muted={muted}
         onToggleMute={() => setMuted((v) => !v)}
         onUpdateSetting={updateGestureSetting}
@@ -798,6 +938,8 @@ export default function App() {
         onTestGesture={handleTestGesture}
         onChangeCombos={setCombos}
         onTestCombo={handleTestCombo}
+        onChangeDomainConfig={setDomainConfig}
+        onTriggerDomain={handleTriggerDomain}
       />
 
       {/* QR Code modal for connecting phone */}
